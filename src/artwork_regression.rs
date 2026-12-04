@@ -174,8 +174,8 @@ fn narrow_covers_keep_render_allocations_bounded_by_the_viewport() {
             "Render allocated {largest} bytes for {dimensions:?}"
         );
         assert_eq!(
-            artwork.raster.as_ref().unwrap().dimensions(),
-            (u32::from(area.width), u32::from(area.height) * 2)
+            artwork.raster.as_ref().unwrap().key,
+            (area.width, area.height, Renderer::Quadrants)
         );
     }
 }

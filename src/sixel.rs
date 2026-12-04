@@ -1,4 +1,4 @@
-use crate::terminal_backend::DrawBuffer;
+use crate::{artwork::is_cover_block, terminal_backend::DrawBuffer};
 use anyhow::{Context, Result, ensure};
 use crossterm::{
     cursor::{MoveTo, RestorePosition, SavePosition},
@@ -10,10 +10,13 @@ use ratatui::{
     buffer::{Buffer, CellDiffOption},
     layout::Rect,
 };
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    sync::Arc,
+};
 use unicode_width::UnicodeWidthStr;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellSize {
     pub width: u16,
     pub height: u16,
@@ -55,6 +58,69 @@ impl CellSize {
         );
         Ok(cell)
     }
+}
+
+#[cfg(unix)]
+pub fn supported() -> bool {
+    use std::{
+        fs::OpenOptions,
+        io::Read,
+        os::fd::AsRawFd,
+        time::{Duration, Instant},
+    };
+
+    // Probe before the keyboard reader starts. Leave already queued input to it.
+    let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") else {
+        return false;
+    };
+    let mut fd = libc::pollfd {
+        fd: tty.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let waiting = |fd: &mut libc::pollfd, millis| unsafe { libc::poll(fd, 1, millis) };
+    if waiting(&mut fd, 0) != 0 || tty.write_all(b"\x1b[c").is_err() {
+        return false;
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let mut reply = [0; 128];
+    for i in 0..reply.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero()
+            || waiting(&mut fd, left.as_millis() as libc::c_int + 1) <= 0
+            || fd.revents & libc::POLLIN == 0
+            || tty.read(&mut reply[i..=i]).ok() != Some(1)
+        {
+            return false;
+        }
+        match reply[i] {
+            b'c' => return has_sixel_attribute(&reply[..=i]),
+            b'\x1b' | b'\x9b' | b'[' | b'?' | b';' | b'0'..=b'9' => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn has_sixel_attribute(reply: &[u8]) -> bool {
+    // Primary Device Attributes lists Sixel as feature 4 after the device class.
+    reply
+        .strip_prefix(b"\x1b[?")
+        .or_else(|| reply.strip_prefix(b"\x9b?"))
+        .and_then(|params| params.strip_suffix(b"c"))
+        .is_some_and(|params| {
+            params
+                .split(|&byte| byte == b';')
+                .skip(1)
+                .any(|field| field == b"4")
+        })
+}
+
+#[cfg(not(unix))]
+pub fn supported() -> bool {
+    false
 }
 
 pub struct Image {
@@ -121,11 +187,12 @@ impl Image {
     pub fn protect_text(&mut self, buffer: &Buffer, cell: CellSize) {
         for y in 0..self.area.height {
             for x in buffer.area.x..self.area.right() {
-                let symbol = buffer[(x, self.area.y + y)].symbol();
-                // Upper half blocks are the album background, not foreground text.
-                if symbol
-                    .chars()
-                    .all(|ch| ch == ' ' || ch == '▀' || ('\u{2800}'..='\u{28ff}').contains(&ch))
+                let underlay = &buffer[(x, self.area.y + y)];
+                let symbol = underlay.symbol();
+                if is_cover_block(underlay)
+                    || symbol
+                        .chars()
+                        .all(|ch| ch == ' ' || ('\u{2800}'..='\u{28ff}').contains(&ch))
                 {
                     continue;
                 }
@@ -224,8 +291,82 @@ struct EncoderBuffers {
 }
 
 struct Previous {
-    image: Image,
+    image: Option<Image>,
+    cover: Option<Arc<Image>>,
     underlay: Buffer,
+}
+
+fn image_area(cover: Option<&Image>, image: Option<&Image>) -> Option<Rect> {
+    match (cover, image) {
+        (Some(cover), Some(image)) => Some(cover.area.union(image.area)),
+        (Some(image), None) | (None, Some(image)) => Some(image.area),
+        (None, None) => None,
+    }
+}
+
+fn has_cover_underlay(buffer: &Buffer, x: u16, y: u16) -> bool {
+    buffer.cell((x, y)).is_some_and(is_cover_block)
+}
+
+fn cover_patch(
+    area: Rect,
+    cover: &Image,
+    image: Option<&Image>,
+    buffer: &Buffer,
+    cell: CellSize,
+) -> Image {
+    let cell_width = usize::from(cell.width);
+    let cell_height = usize::from(cell.height);
+    let width = usize::from(area.width) * cell_width;
+    let height = usize::from(area.height) * cell_height;
+    let mut patch = Image {
+        area,
+        width,
+        height,
+        palette: cover.palette.clone(),
+        pixels: vec![0; width * height],
+    };
+    let visible_cover = area.intersection(cover.area);
+    for y in visible_cover.y..visible_cover.bottom() {
+        for x in visible_cover.x..visible_cover.right() {
+            if has_cover_underlay(buffer, x, y) {
+                let offset = usize::from(y - area.y) * cell_height * width
+                    + usize::from(x - area.x) * cell_width;
+                for (target, source) in patch.pixels[offset..]
+                    .chunks_mut(width)
+                    .zip(cover.cell_rows(x, y, cell).unwrap())
+                {
+                    target[..cell_width].copy_from_slice(source);
+                }
+            }
+        }
+    }
+    if let Some(image) = image
+        && let stage = area.intersection(image.area)
+        && !stage.is_empty()
+    {
+        let palette_offset = patch.palette.len() - 1;
+        patch.palette.extend_from_slice(&image.palette[1..]);
+        assert!(patch.palette.len() <= 256, "Sixel palette overflow");
+        let top = usize::from(stage.y - area.y) * cell_height;
+        let left = usize::from(stage.x - area.x) * cell_width;
+        let src_top = usize::from(stage.y - image.area.y) * cell_height;
+        let src_left = usize::from(stage.x - image.area.x) * cell_width;
+        let columns = usize::from(stage.width) * cell_width;
+        for row in 0..usize::from(stage.height) * cell_height {
+            let source = (src_top + row) * image.width + src_left;
+            let target = (top + row) * width + left;
+            for (dst, &src) in patch.pixels[target..target + columns]
+                .iter_mut()
+                .zip(&image.pixels[source..source + columns])
+            {
+                if src != 0 {
+                    *dst = (usize::from(src) + palette_offset) as u8;
+                }
+            }
+        }
+    }
+    patch
 }
 
 pub struct Presenter {
@@ -260,22 +401,49 @@ impl Presenter {
         self.mode == UpdateMode::Full || self.reset
     }
 
-    fn changed_area(&self, image: Option<&Image>, buffer: &Buffer, cell: CellSize) -> Rect {
+    fn changed_area(
+        &self,
+        image: Option<&Image>,
+        cover: Option<&Arc<Image>>,
+        buffer: &Buffer,
+        cell: CellSize,
+    ) -> Rect {
         let previous = self.previous.as_ref();
-        let old = previous.map(|previous| &previous.image);
-        let bounds = match (old, image) {
-            (Some(old), Some(new)) => old.area.union(new.area),
-            (Some(old), None) => old.area,
-            (None, Some(new)) => new.area,
+        let old = previous.and_then(|previous| previous.image.as_ref());
+        let old_cover = previous.and_then(|previous| previous.cover.as_ref());
+        let bounds = match (
+            previous.map(|previous| previous.underlay.area),
+            image_area(cover.map(Arc::as_ref), image),
+        ) {
+            (Some(old), Some(new)) => old.union(new),
+            (Some(area), None) | (None, Some(area)) => area,
             (None, None) => return Rect::default(),
         }
         .intersection(buffer.area);
+        let same_cover = match (old_cover, cover) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
         let same_palette = old.zip(image).is_some_and(|(a, b)| a.palette == b.palette);
         let mut changed: Option<Rect> = None;
         for y in bounds.y..bounds.bottom() {
             for x in bounds.x..bounds.right() {
                 let text_changed = previous
                     .is_some_and(|previous| previous.underlay.cell((x, y)) != buffer.cell((x, y)));
+                if !same_cover || text_changed {
+                    let covered = cover.is_some_and(|cover| cover.area.contains((x, y).into()))
+                        && has_cover_underlay(buffer, x, y);
+                    let was_covered = old_cover
+                        .is_some_and(|cover| cover.area.contains((x, y).into()))
+                        && previous
+                            .is_some_and(|previous| has_cover_underlay(&previous.underlay, x, y));
+                    if covered || was_covered {
+                        let cell = Rect::new(x, y, 1, 1);
+                        changed = Some(changed.map_or(cell, |area| area.union(cell)));
+                        continue;
+                    }
+                }
                 let before =
                     old.and_then(|image| image.cell_rows(x, y, cell).map(|rows| (image, rows)));
                 let after =
@@ -312,15 +480,20 @@ impl Presenter {
         &mut self,
         writer: &mut impl Write,
         image: Option<Image>,
+        cover: Option<Arc<Image>>,
         buffer: &Buffer,
         cell: CellSize,
     ) -> io::Result<()> {
+        let bounds = image_area(cover.as_deref(), image.as_ref());
         if self.full_redraw() {
-            if let Some(image) = &image {
+            if let (Some(cover), Some(bounds)) = (&cover, bounds) {
+                let patch = cover_patch(bounds, cover, image.as_ref(), buffer, cell);
+                write_image(writer, &patch, &mut self.encoder)?;
+            } else if let Some(image) = &image {
                 write_image(writer, image, &mut self.encoder)?;
             }
         } else {
-            let area = self.changed_area(image.as_ref(), buffer, cell);
+            let area = self.changed_area(image.as_ref(), cover.as_ref(), buffer, cell);
             if !area.is_empty() {
                 // Transparent sixels blend with old pixels. Repainting the text
                 // cells removes those pixels and restores the wave/art underneath.
@@ -332,18 +505,23 @@ impl Presenter {
                     &mut CrosstermBackend::new(&mut *writer),
                     Buffer::empty(area).diff_iter(&underlay),
                 )?;
-                if let Some(patch) = image.as_ref().and_then(|image| image.crop(area, cell)) {
+                if let Some(cover) = &cover {
+                    let patch = cover_patch(area, cover, image.as_ref(), buffer, cell);
+                    write_image(writer, &patch, &mut self.encoder)?;
+                } else if let Some(patch) = image.as_ref().and_then(|image| image.crop(area, cell))
+                {
                     write_image(writer, &patch, &mut self.encoder)?;
                 }
             }
         }
         writer.flush()?;
-        if image.is_none() {
+        if bounds.is_none() {
             self.encoder = EncoderBuffers::default();
         }
-        self.previous = image.map(|image| Previous {
-            underlay: copy_area(buffer, image.area),
+        self.previous = bounds.map(|area| Previous {
+            underlay: copy_area(buffer, area),
             image,
+            cover,
         });
         self.reset = false;
         Ok(())
@@ -414,12 +592,13 @@ impl FrameGuard {
         &mut self,
         presenter: &mut Presenter,
         image: Option<Image>,
+        cover: Option<Arc<Image>>,
         buffer: &Buffer,
         cell: CellSize,
     ) -> io::Result<()> {
         execute!(io::stdout(), SavePosition)?;
         self.saved = true;
-        presenter.present(&mut io::stdout().lock(), image, buffer, cell)
+        presenter.present(&mut io::stdout().lock(), image, cover, buffer, cell)
     }
 }
 
@@ -437,6 +616,17 @@ mod tests {
     use super::*;
     use crate::terminal_backend::TerminalBackend;
     use ratatui::backend::Backend;
+
+    #[test]
+    #[cfg(unix)]
+    fn primary_device_attributes_require_the_sixel_feature() {
+        assert!(has_sixel_attribute(b"\x1b[?64;1;4;22c"));
+        assert!(has_sixel_attribute(b"\x9b?62;4c"));
+        assert!(!has_sixel_attribute(b"\x1b[?64;1;22c"));
+        assert!(!has_sixel_attribute(b"\x1b[?64;14;40c"));
+        assert!(!has_sixel_attribute(b"\x1b[?4c"));
+        assert!(!has_sixel_attribute(b"\x1b[>64;4c"));
+    }
 
     // Model transparent sixels layered over cell-based text erasure, as in foot.
     struct PixelTerminal {
@@ -582,7 +772,7 @@ mod tests {
                 .draw(old.diff_iter(&buffer))
                 .unwrap();
             presenter
-                .present(&mut output, image.take(), &buffer, cell)
+                .present(&mut output, image.take(), None, &buffer, cell)
                 .unwrap();
             terminal.apply(&output);
             assert_eq!(
@@ -605,6 +795,7 @@ mod tests {
             .present(
                 &mut Vec::new(),
                 Some(fixture_image(area, cell, 0)),
+                None,
                 &buffer,
                 cell,
             )
@@ -612,22 +803,120 @@ mod tests {
         let image = fixture_image(area, cell, 0);
         assert!(
             presenter
-                .changed_area(Some(&image), &buffer, cell)
+                .changed_area(Some(&image), None, &buffer, cell)
                 .is_empty()
         );
         let mut output = Vec::new();
         presenter
-            .present(&mut output, Some(image), &buffer, cell)
+            .present(&mut output, Some(image), None, &buffer, cell)
             .unwrap();
         assert!(output.is_empty());
 
         let mut image = fixture_image(area, cell, 0);
         image.pixels[1] = 7;
-        let changed = presenter.changed_area(Some(&image), &buffer, cell);
+        let changed = presenter.changed_area(Some(&image), None, &buffer, cell);
         assert_eq!(changed, Rect::new(2, 1, 1, 1));
         let cropped = image.crop(changed, cell).unwrap();
         assert_eq!((cropped.width, cropped.height), (2, 3));
         assert_eq!(decode(&cropped.encode(), 2, 3), cropped.pixels);
+    }
+
+    #[test]
+    fn static_cover_composes_with_the_dancer_and_restores_text_cells() {
+        let cell = CellSize {
+            width: 2,
+            height: 3,
+        };
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 4));
+        let area = Rect::new(1, 1, 3, 2);
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                buffer[(x, y)]
+                    .set_char('▞')
+                    .set_fg(ratatui::style::Color::Rgb(20, 30, 40))
+                    .set_bg(ratatui::style::Color::Rgb(40, 30, 20));
+            }
+        }
+        let mut cover = fixture_image(area, cell, 0);
+        cover.palette[1] = [51, 0, 0];
+        cover.pixels.fill(1);
+        let cover = Arc::new(cover);
+        let dancer = || {
+            let mut image = fixture_image(Rect::new(2, 1, 1, 1), cell, 0);
+            image.palette[1] = [0, 255, 0];
+            image.pixels.fill(0);
+            image.pixels[0] = 1;
+            image
+        };
+        let mut presenter = Presenter::new(UpdateMode::Diff);
+        let mut terminal = PixelTerminal {
+            width: 12,
+            cell,
+            pixels: vec![None; 12 * 12],
+            cursor: (0, 0),
+        };
+        let mut output = Vec::new();
+        let cover_pixel = 3 * 12 + 2;
+        let dancer_pixel = cover_pixel + 2;
+        presenter
+            .present(
+                &mut output,
+                Some(dancer()),
+                Some(cover.clone()),
+                &buffer,
+                cell,
+            )
+            .unwrap();
+        terminal.apply(&output);
+        assert_eq!(terminal.pixels[cover_pixel], Some([20, 0, 0]));
+        assert_eq!(terminal.pixels[dancer_pixel], Some([0, 100, 0]));
+        assert_eq!(terminal.pixels[dancer_pixel + 1], Some([20, 0, 0]));
+
+        output.clear();
+        presenter
+            .present(
+                &mut output,
+                Some(dancer()),
+                Some(cover.clone()),
+                &buffer,
+                cell,
+            )
+            .unwrap();
+        assert!(
+            output.is_empty(),
+            "An unchanged cover and dancer must emit no graphics"
+        );
+
+        buffer[(1, 1)].set_char('T');
+        presenter
+            .present(
+                &mut output,
+                Some(dancer()),
+                Some(cover.clone()),
+                &buffer,
+                cell,
+            )
+            .unwrap();
+        terminal.apply(&output);
+        assert_eq!(terminal.pixels[cover_pixel], None);
+        assert_eq!(terminal.pixels[dancer_pixel], Some([0, 100, 0]));
+
+        output.clear();
+        buffer[(1, 1)].set_char('▞');
+        presenter
+            .present(&mut output, None, Some(cover), &buffer, cell)
+            .unwrap();
+        terminal.apply(&output);
+        assert_eq!(terminal.pixels[cover_pixel], Some([20, 0, 0]));
+        assert_eq!(terminal.pixels[dancer_pixel], Some([20, 0, 0]));
+
+        output.clear();
+        presenter
+            .present(&mut output, None, None, &buffer, cell)
+            .unwrap();
+        terminal.apply(&output);
+        assert!(terminal.pixels.iter().all(Option::is_none));
+        assert!(!presenter.active());
     }
 
     #[test]
@@ -650,7 +939,7 @@ mod tests {
         };
         let mut presenter = Presenter::new(UpdateMode::Diff);
         presenter
-            .present(&mut Vec::new(), Some(make_image()), &buffer, cell)
+            .present(&mut Vec::new(), Some(make_image()), None, &buffer, cell)
             .unwrap();
 
         let mut image = make_image();
@@ -661,20 +950,20 @@ mod tests {
         }
         assert!(
             presenter
-                .changed_area(Some(&image), &buffer, cell)
+                .changed_area(Some(&image), None, &buffer, cell)
                 .is_empty()
         );
         image.palette[7] = [17, 42, 90];
         assert!(
             presenter
-                .changed_area(Some(&image), &buffer, cell)
+                .changed_area(Some(&image), None, &buffer, cell)
                 .is_empty()
         );
 
         // Opaque black must repaint a previously transparent pixel.
         image.pixels[0] = 2;
         assert_eq!(
-            presenter.changed_area(Some(&image), &buffer, cell),
+            presenter.changed_area(Some(&image), None, &buffer, cell),
             Rect::new(2, 1, 1, 1)
         );
     }
@@ -707,6 +996,7 @@ mod tests {
                 .present(
                     &mut output,
                     Some(fixture_image(area, cell, 0)),
+                    None,
                     &buffer,
                     cell,
                 )
@@ -715,7 +1005,7 @@ mod tests {
             assert!(presenter.active());
         }
         presenter
-            .present(&mut Vec::new(), None, &buffer, cell)
+            .present(&mut Vec::new(), None, None, &buffer, cell)
             .unwrap();
         assert!(!presenter.active());
     }
@@ -812,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn album_art_half_blocks_do_not_mask_the_sixel_dancer() {
+    fn album_art_quadrants_do_not_mask_the_sixel_dancer() {
         let mut image = Image {
             area: Rect::new(0, 0, 3, 2),
             width: 12,
@@ -822,8 +1112,12 @@ mod tests {
         };
         let original = image.pixels.clone();
         let mut buffer = Buffer::empty(image.area);
-        for cell in &mut buffer.content {
-            cell.set_char('▀')
+        for (cell, block) in buffer
+            .content
+            .iter_mut()
+            .zip(['▀', '▌', '▞', '▘', '▝', '▖'])
+        {
+            cell.set_char(block)
                 .set_fg(ratatui::style::Color::Rgb(20, 30, 40))
                 .set_bg(ratatui::style::Color::Rgb(40, 30, 20));
         }

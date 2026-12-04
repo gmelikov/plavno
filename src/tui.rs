@@ -1,6 +1,6 @@
 use crate::{
     MediaControls,
-    artwork::Artwork,
+    artwork::{Artwork, Renderer as CoverRenderer},
     backend::PlaybackMode,
     cached_frame::CachedFrame,
     controls::{self, Controls},
@@ -174,15 +174,20 @@ pub fn run(
     media_controls: Option<MediaControls>,
     wave_enabled: bool,
     options: Options,
+    cover_renderer: CoverRenderer,
 ) -> Result<()> {
     let mut cell_size = if options.renderer == Renderer::Sixel {
         Some(crate::sixel::CellSize::read()?)
     } else {
-        None
+        crate::sixel::CellSize::read().ok()
     };
     let mut sixel = crate::sixel::Presenter::new(options.sixel_update);
     let guard = TerminalGuard::new()?;
     enable_raw_mode()?;
+    let native_cover = cell_size.is_some() && crate::sixel::supported();
+    if options.renderer != Renderer::Sixel && !native_cover {
+        cell_size = None;
+    }
     execute!(std::io::stdout(), EnterAlternateScreen)?;
     let mut terminal = Terminal::new(TerminalBackend::new(std::io::stdout()))?;
     execute!(
@@ -229,6 +234,11 @@ pub fn run(
     let mut visual = Visualization::new(options);
     let mut visual_enabled = wave_enabled;
     let mut artwork = Artwork::new()?;
+    artwork.set_renderer(if cover_renderer == CoverRenderer::Sixel && !native_cover {
+        CoverRenderer::default()
+    } else {
+        cover_renderer
+    });
     let mut scene: Option<Scene> = None;
     let mut dirty = true;
     let mut last_draw = Instant::now();
@@ -276,16 +286,20 @@ pub fn run(
                 let columns = terminal.size()?.width;
                 visual.update(
                     &engine,
-                    cell_size.map_or(columns, |cell| cell.dance_columns(columns)),
+                    cell_size
+                        .filter(|_| visual.renderer == Renderer::Sixel)
+                        .map_or(columns, |cell| cell.dance_columns(columns)),
                 );
             }
             let visible_visual = visual_enabled.then_some(&visual);
-            let graphics = cell_size.is_some()
+            let dance_graphics = visual.renderer == Renderer::Sixel
+                && cell_size.is_some()
                 && view.is_player()
                 && visual_enabled
                 && visual.mode == Mode::Dance;
+            let cover_graphics = cell_size.is_some() && view.is_player() && artwork.has_sixel();
             let full_redraw = sixel.full_redraw();
-            let mut sync = if graphics || sixel.active() {
+            let mut sync = if dance_graphics || cover_graphics || sixel.active() {
                 Some(crate::sixel::FrameGuard::begin(full_redraw)?)
             } else {
                 None
@@ -312,7 +326,7 @@ pub fn run(
                     );
                 }
             })?;
-            let image = if graphics {
+            let image = if dance_graphics {
                 dance_area
                     .zip(cell_size)
                     .and_then(|(area, cell)| visual.sixel(area, cell, completed.buffer))
@@ -321,7 +335,12 @@ pub fn run(
                 None
             };
             if let Some(sync) = &mut sync {
-                sync.present(&mut sixel, image, completed.buffer, cell_size.unwrap())?;
+                let cell = cell_size.unwrap();
+                let cover = scene
+                    .as_ref()
+                    .filter(|_| cover_graphics)
+                    .and_then(|scene| artwork.sixel(scene.cover, cell));
+                sync.present(&mut sixel, image, cover, completed.buffer, cell)?;
             }
             drop(sync);
             last_draw = Instant::now();
@@ -536,6 +555,11 @@ pub fn run(
                                 KeyCode::Char('l') => engine.like(),
                                 KeyCode::Char('d') => engine.dislike(),
                                 KeyCode::Char('u') => engine.undo_dislike(),
+                                KeyCode::Char('a') => {
+                                    let renderer = artwork.renderer().next(native_cover);
+                                    artwork.set_renderer(renderer);
+                                    engine.message = format!("Cover: {}", renderer.label());
+                                }
                                 KeyCode::Char('v') => {
                                     visual_enabled = !visual_enabled;
                                     controls.reset();
@@ -627,6 +651,7 @@ struct Scene {
     frame: CachedFrame,
     playback: &'static str,
     wave: Rect,
+    cover: Rect,
     dance: Rect,
     progress: Rect,
     duration: Option<f64>,
@@ -976,6 +1001,7 @@ fn build_scene(
         frame: cached,
         playback,
         wave: details,
+        cover: inner,
         dance: dance_area,
         progress: rows[1],
         duration: engine.track().and_then(|track| track.duration),

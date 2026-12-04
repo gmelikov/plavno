@@ -1,5 +1,10 @@
+use crate::sixel;
 use image::{ImageFormat, ImageReader, Rgb, RgbImage, imageops::FilterType};
-use ratatui::{buffer::Buffer, layout::Rect, style::Color};
+use ratatui::{
+    buffer::{Buffer, Cell},
+    layout::Rect,
+    style::Color,
+};
 use std::{
     collections::VecDeque,
     io::Cursor,
@@ -9,6 +14,52 @@ use std::{
     },
     time::Duration,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Renderer {
+    Half,
+    #[default]
+    Quadrants,
+    Braille,
+    Sixel,
+}
+
+impl Renderer {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "half" => Self::Half,
+            "quadrants" => Self::Quadrants,
+            "braille" => Self::Braille,
+            "sixel" => Self::Sixel,
+            _ => return None,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Half => "Half blocks",
+            Self::Quadrants => "Quadrants",
+            Self::Braille => "Braille",
+            Self::Sixel => "Sixel",
+        }
+    }
+
+    pub fn next(self, sixel_supported: bool) -> Self {
+        match self {
+            Self::Quadrants => Self::Half,
+            Self::Half if sixel_supported => Self::Sixel,
+            Self::Half | Self::Sixel => Self::Braille,
+            Self::Braille => Self::Quadrants,
+        }
+    }
+
+    fn text(self) -> Self {
+        match self {
+            Self::Sixel => Self::Quadrants,
+            other => other,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoverSource<S = String> {
@@ -40,6 +91,174 @@ type Reply = (CoverSource, Option<Cover>);
 const COVER_SIZE: u32 = 192;
 const MAX_IMAGE_SIZE: u32 = 2048;
 const MAX_DECODE_BYTES: usize = 32 * 1024 * 1024;
+const QUADRANTS: [char; 16] = [
+    ' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█',
+];
+const BRAILLE_BITS: [u8; 8] = [1, 8, 2, 16, 4, 32, 64, 128];
+
+pub fn is_cover_block(cell: &Cell) -> bool {
+    let mut glyphs = cell.symbol().chars();
+    matches!(glyphs.next(), Some('▀' | '▄' | '▌' | '▐' | '█' | '▖'..='▟'))
+        && glyphs.next().is_none()
+        && [cell.fg, cell.bg]
+            .iter()
+            .all(|color| matches!(color, Color::Rgb(r, g, b) if *r <= 56 && *g <= 56 && *b <= 56))
+}
+
+#[derive(Clone, Copy)]
+struct CoverCell {
+    glyph: char,
+    fg: [u8; 3],
+    bg: [u8; 3],
+}
+
+struct TextRaster {
+    key: (u16, u16, Renderer),
+    cells: Vec<CoverCell>,
+}
+
+fn dim(color: [u8; 3]) -> [u8; 3] {
+    color.map(|channel| (u16::from(channel) * 22 / 100) as u8)
+}
+
+fn sample(image: &RgbImage, width: u32, height: u32, pixel_height: u32) -> RgbImage {
+    let (source_width, source_height) = image.dimensions();
+    let display_width = u64::from(width);
+    let display_height = u64::from(height) * u64::from(pixel_height);
+    let (crop_width, crop_height) =
+        if u64::from(source_width) * display_height > u64::from(source_height) * display_width {
+            (
+                ((u64::from(source_height) * display_width / display_height) as u32).max(1),
+                source_height,
+            )
+        } else {
+            (
+                source_width,
+                ((u64::from(source_width) * display_height / display_width) as u32).max(1),
+            )
+        };
+    let cropped = image::imageops::crop_imm(
+        image,
+        (source_width - crop_width) / 2,
+        (source_height - crop_height) / 2,
+        crop_width,
+        crop_height,
+    )
+    .to_image();
+    image::imageops::resize(&cropped, width, height, FilterType::Triangle)
+}
+
+// Find the two groups with the smallest total squared RGB error. A mask and
+// its complement describe the same partition. Visit masks in Gray code so
+// each candidate adds or removes only one pixel from the running sum.
+fn fit_colors<const N: usize>(pixels: [[u8; 3]; N]) -> (u8, [u8; 3], [u8; 3]) {
+    if pixels[1..].iter().all(|color| *color == pixels[0]) {
+        return (0, pixels[0], pixels[0]);
+    }
+    let pixels = pixels.map(|color| color.map(i32::from));
+    let total = std::array::from_fn::<_, 3, _>(|channel| {
+        pixels.iter().map(|pixel| pixel[channel]).sum::<i32>()
+    });
+    let (mut mask, mut count, mut sum) = (0u8, 0, [0; 3]);
+    let (mut best_mask, mut best_score, mut best_weight) = (1, -1, 1);
+    for step in 1u8..(1 << (N - 1)) {
+        let changed = step.trailing_zeros() as usize;
+        mask ^= 1 << changed;
+        let sign = if mask & (1 << changed) != 0 { 1 } else { -1 };
+        count += sign;
+        for (sum, value) in sum.iter_mut().zip(pixels[changed]) {
+            *sum += sign * value;
+        }
+        let score: i32 = sum
+            .iter()
+            .zip(total)
+            .map(|(sum, total)| (N as i32 * sum - count * total).pow(2))
+            .sum();
+        let weight = count * (N as i32 - count);
+        if score * best_weight > best_score * weight {
+            (best_mask, best_score, best_weight) = (mask, score, weight);
+        }
+    }
+    if best_mask.count_ones() as usize > N / 2 {
+        best_mask ^= ((1u16 << N) - 1) as u8;
+    }
+    let count = best_mask.count_ones() as i32;
+    let foreground = std::array::from_fn::<_, 3, _>(|channel| {
+        pixels
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| best_mask & (1 << index) != 0)
+            .map(|(_, color)| color[channel])
+            .sum::<i32>()
+    });
+    let average = |sum, count| ((sum + count / 2) / count) as u8;
+    (
+        best_mask,
+        foreground.map(|sum| average(sum, count)),
+        std::array::from_fn(|channel| {
+            average(total[channel] - foreground[channel], N as i32 - count)
+        }),
+    )
+}
+
+impl TextRaster {
+    fn new(image: &RgbImage, key: (u16, u16, Renderer)) -> Self {
+        let (width, height, mode) = key;
+        let (columns, rows) = match mode {
+            Renderer::Half => (1, 2),
+            Renderer::Braille => (2, 4),
+            Renderer::Quadrants | Renderer::Sixel => (2, 2),
+        };
+        // The text cells are twice as tall as they are wide. Quadrant
+        // samples themselves are rectangular, unlike the Braille samples.
+        let raster = sample(
+            image,
+            u32::from(width) * columns,
+            u32::from(height) * rows,
+            if mode == Renderer::Quadrants { 2 } else { 1 },
+        );
+        let mut cells = Vec::with_capacity(usize::from(width) * usize::from(height));
+        for y in 0..u32::from(height) {
+            for x in 0..u32::from(width) {
+                let pixel = |index: u32| {
+                    dim(raster
+                        .get_pixel(x * columns + index % columns, y * rows + index / columns)
+                        .0)
+                };
+                let (glyph, fg, bg) = match mode {
+                    Renderer::Half => ('▀', pixel(0), pixel(1)),
+                    Renderer::Quadrants => {
+                        let (mask, fg, bg) =
+                            fit_colors(std::array::from_fn::<_, 4, _>(|i| pixel(i as u32)));
+                        (
+                            if mask == 0 {
+                                '▀'
+                            } else {
+                                QUADRANTS[usize::from(mask)]
+                            },
+                            fg,
+                            bg,
+                        )
+                    }
+                    Renderer::Braille => {
+                        let (mask, fg, bg) =
+                            fit_colors(std::array::from_fn::<_, 8, _>(|i| pixel(i as u32)));
+                        let dots: u8 = BRAILLE_BITS
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(index, _)| mask & (1 << index) != 0)
+                            .map(|(_, bit)| bit)
+                            .sum();
+                        (char::from_u32(0x2800 + u32::from(dots)).unwrap(), fg, bg)
+                    }
+                    Renderer::Sixel => unreachable!("Sixel uses the quadrant text underlay"),
+                };
+                cells.push(CoverCell { glyph, fg, bg });
+            }
+        }
+        Self { key, cells }
+    }
+}
 
 #[derive(Default)]
 struct Pending {
@@ -60,7 +279,9 @@ pub struct Artwork {
     replies: Receiver<Reply>,
     cache: VecDeque<(CoverSource, Cover)>,
     image: Option<Cover>,
-    raster: Option<RgbImage>,
+    renderer: Renderer,
+    raster: Option<TextRaster>,
+    sixel: Option<(Rect, sixel::CellSize, Arc<sixel::Image>)>,
 }
 
 impl Artwork {
@@ -99,7 +320,9 @@ impl Artwork {
             replies,
             cache: VecDeque::new(),
             image: None,
+            renderer: Renderer::default(),
             raster: None,
+            sixel: None,
         })
     }
 
@@ -115,6 +338,7 @@ impl Artwork {
                 .find(|(key, _)| Some(key.as_str()) == source)
                 .map(|(_, image)| image.clone());
             self.raster = None;
+            self.sixel = None;
             changed = true;
         }
         while let Ok((key, image)) = self.replies.try_recv() {
@@ -127,6 +351,7 @@ impl Artwork {
                 if self.wanted.as_ref() == Some(&key) {
                     self.image = Some(image);
                     self.raster = None;
+                    self.sixel = None;
                     changed = true;
                 }
             }
@@ -147,43 +372,84 @@ impl Artwork {
         if area.is_empty() {
             return;
         }
-        // Two vertical pixels per cell compensate for the terminal's tall glyphs.
-        let size = (u32::from(area.width), u32::from(area.height) * 2);
-        if self.raster.as_ref().map(RgbImage::dimensions) != Some(size) {
-            let (width, height) = image.dimensions();
-            let (crop_width, crop_height) = if width * size.1 > height * size.0 {
-                ((height * size.0 / size.1).max(1), height)
-            } else {
-                (width, (width * size.1 / size.0).max(1))
-            };
-            let cropped = image::imageops::crop_imm(
-                &**image,
-                (width - crop_width) / 2,
-                (height - crop_height) / 2,
-                crop_width,
-                crop_height,
-            )
-            .to_image();
-            let mut raster =
-                image::imageops::resize(&cropped, size.0, size.1, FilterType::Triangle);
-            for pixel in raster.pixels_mut() {
-                for channel in &mut pixel.0 {
-                    *channel = (u16::from(*channel) * 22 / 100) as u8;
-                }
-            }
-            self.raster = Some(raster);
+        let key = (area.width, area.height, self.renderer.text());
+        if self.raster.as_ref().map(|raster| raster.key) != Some(key) {
+            self.raster = Some(TextRaster::new(image, key));
         }
         let raster = self.raster.as_ref().unwrap();
-        for y in 0..area.height {
-            for x in 0..area.width {
-                let top = raster.get_pixel(u32::from(x), u32::from(y) * 2).0;
-                let bottom = raster.get_pixel(u32::from(x), u32::from(y) * 2 + 1).0;
-                buffer[(area.x + x, area.y + y)]
-                    .set_char('▀')
-                    .set_fg(Color::Rgb(top[0], top[1], top[2]))
-                    .set_bg(Color::Rgb(bottom[0], bottom[1], bottom[2]));
+        for (row, cells) in raster
+            .cells
+            .chunks_exact(usize::from(area.width))
+            .enumerate()
+        {
+            for (
+                col,
+                &CoverCell {
+                    glyph,
+                    fg: [r, g, b],
+                    bg: [br, bg, bb],
+                },
+            ) in cells.iter().enumerate()
+            {
+                buffer[(area.x + col as u16, area.y + row as u16)]
+                    .set_char(glyph)
+                    .set_fg(Color::Rgb(r, g, b))
+                    .set_bg(Color::Rgb(br, bg, bb));
             }
         }
+    }
+
+    pub fn renderer(&self) -> Renderer {
+        self.renderer
+    }
+
+    pub fn set_renderer(&mut self, renderer: Renderer) {
+        self.renderer = renderer;
+        if renderer != Renderer::Sixel {
+            self.sixel = None;
+        }
+    }
+
+    pub fn has_sixel(&self) -> bool {
+        self.renderer == Renderer::Sixel && self.image.is_some()
+    }
+
+    pub fn sixel(&mut self, area: Rect, cell: sixel::CellSize) -> Option<Arc<sixel::Image>> {
+        let image = self.image.as_ref()?;
+        if self.renderer != Renderer::Sixel || area.is_empty() {
+            return None;
+        }
+        if let Some((cached_area, cached_cell, image)) = &self.sixel
+            && (*cached_area, *cached_cell) == (area, cell)
+        {
+            return Some(image.clone());
+        }
+        let width = u32::from(area.width) * u32::from(cell.width);
+        let height = u32::from(area.height) * u32::from(cell.height);
+        // A 6³ palette leaves room for the dancer's 27 visible colors.
+        let mut palette = vec![[0; 3]];
+        let mut lookup = [0; 216];
+        let pixels = sample(image, width, height, 1)
+            .pixels()
+            .map(|pixel| {
+                let [r, g, b] = pixel.0.map(|value| (usize::from(value) * 5 + 127) / 255);
+                let index = 36 * r + 6 * g + b;
+                if lookup[index] == 0 {
+                    lookup[index] = palette.len() as u8;
+                    palette.push(dim([r, g, b].map(|level| (level * 51) as u8)));
+                }
+                lookup[index]
+            })
+            .collect();
+        let image = Arc::new(sixel::Image {
+            area,
+            width: width as usize,
+            height: height as usize,
+            palette,
+            pixels,
+        });
+        self.sixel = Some((area, cell, image.clone()));
+        Some(image)
     }
 
     #[cfg(any(target_os = "macos", windows))]
@@ -510,8 +776,31 @@ mod tests {
             replies,
             cache: VecDeque::new(),
             image: Some(Arc::new(image)),
+            renderer: Renderer::Quadrants,
             raster: None,
+            sixel: None,
         }
+    }
+
+    #[test]
+    fn quadrants_preserve_a_diagonal_edge_and_both_colors() {
+        let area = Rect::new(0, 0, 1, 1);
+        let mut buffer = Buffer::empty(area);
+        let mut artwork = artwork(RgbImage::from_fn(2, 4, |x, y| {
+            if (x + y / 2) % 2 == 0 {
+                Rgb([200, 100, 50])
+            } else {
+                Rgb([50, 100, 200])
+            }
+        }));
+        artwork.render(area, &mut buffer);
+        let cell = &buffer[(0, 0)];
+        assert_eq!(cell.symbol(), "▞");
+        let Color::Rgb(r, 22, b) = cell.fg else {
+            panic!("Unexpected foreground color")
+        };
+        assert!(r < b);
+        assert_eq!(cell.bg, Color::Rgb(b, 22, r));
     }
 
     #[test]
@@ -533,11 +822,14 @@ mod tests {
                 .chars()
                 .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
         }));
-        let raster = artwork.raster.as_ref().unwrap().as_ptr();
+        let raster = artwork.raster.as_ref().unwrap().cells.as_ptr();
         artwork.render(inner, &mut buffer);
-        assert_eq!(artwork.raster.as_ref().unwrap().as_ptr(), raster);
+        assert_eq!(artwork.raster.as_ref().unwrap().cells.as_ptr(), raster);
         artwork.render(Rect::new(1, 1, 10, 3), &mut buffer);
-        assert_eq!(artwork.raster.as_ref().unwrap().dimensions(), (10, 6));
+        assert_eq!(
+            artwork.raster.as_ref().unwrap().key,
+            (10, 3, Renderer::Quadrants)
+        );
     }
 
     #[test]

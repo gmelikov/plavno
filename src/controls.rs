@@ -83,6 +83,7 @@ fn button_specs(engine: &Engine, shift: bool) -> Vec<ButtonSpec> {
         ),
         ("Wave", "w", KeyCode::Char('w'), true),
         ("Visual", "v", KeyCode::Char('v'), true),
+        ("Cover", "a", KeyCode::Char('a'), true),
         ("Dance", "b", KeyCode::Char('b'), true),
         ("Flow", "g", KeyCode::Char('g'), engine.can_tune_wave()),
         ("Quit", "q", KeyCode::Char('q'), true),

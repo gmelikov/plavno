@@ -213,6 +213,7 @@ on Linux and macOS, modifier reporting requires the Kitty keyboard protocol
 | Shift+F | Favorites in order, most recently added first (Yandex, VK, YouTube Music) |
 | g | Flow: Calm, Balanced, Energetic, Work; choose with 1–4 or a click |
 | v | Toggle visualization |
+| a | Cycle album artwork through quadrants, half blocks, Sixel, and Braille |
 | b | Toggle a dancing silhouette over the wave; `--dance` starts with both |
 | Ctrl+C | Copy selected text; quit when nothing is selected |
 | Esc / q | Clear selection or close a view / quit |
@@ -239,6 +240,12 @@ previous look. See [dance rendering](docs/dance.md) for the original pose sheet.
 Sixel defaults to `--sixel-update diff`, restoring and redrawing only the changed
 region. Use `--sixel-update full` to clear and repaint each frame instead.
 Sixel requires a compatible terminal; the default braille renderer works without it.
+
+Album covers use quadrants by default. Press `a` or click `Cover` to switch
+the rendering during playback. Use `--cover half`, `--cover quadrants`,
+`--cover braille`, or `--cover sixel` to choose the starting mode.
+The cycle skips Sixel unless the terminal reports Sixel support and provides
+pixel dimensions. If either is unavailable, `--cover sixel` starts with quadrants.
 
 Hover over the album artwork: the left third plays the previous track, the center
 toggles playback, and the right third plays the next track. Click the progress bar

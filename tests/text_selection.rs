@@ -26,7 +26,17 @@ impl Drop for Fixture {
 }
 
 fn read_until(master: &mut File, output: &mut Vec<u8>, done: impl Fn(&[u8]) -> bool) {
+    read_until_with_attributes(master, output, None, done);
+}
+
+fn read_until_with_attributes(
+    master: &mut File,
+    output: &mut Vec<u8>,
+    primary_attributes: Option<&[u8]>,
+    done: impl Fn(&[u8]) -> bool,
+) {
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut primary_attributes = primary_attributes;
     // A PTY read may end inside a synchronized repaint, after the old screen
     // was cleared. Evaluate the screen only after that frame has finished.
     let unfinished_frame = |bytes: &[u8]| {
@@ -44,6 +54,11 @@ fn read_until(master: &mut File, output: &mut Vec<u8>, done: impl Fn(&[u8]) -> b
         }
         for _ in requests..output.windows(4).filter(|w| *w == b"\x1b[6n").count() {
             master.write_all(b"\x1b[1;1R").unwrap();
+        }
+        if output.windows(3).any(|chunk| chunk == b"\x1b[c")
+            && let Some(reply) = primary_attributes.take()
+        {
+            master.write_all(reply).unwrap();
         }
         assert!(output.len() < 1024 * 1024, "TUI produced excessive output");
         assert!(
@@ -880,6 +895,58 @@ fn tui_keeps_full_height_album_artwork_when_visualization_is_disabled() {
             .unwrap()
             .contains('▀')
     );
+}
+
+#[test]
+fn tui_cycles_all_cover_renderers_during_playback() {
+    let cover_track = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tagged.flac");
+    let (_fixture, mut master) =
+        spawn_player(&["--no-wave", "--renderer", "sixel", "--file", cover_track]);
+    let mut output = Vec::new();
+    read_until_with_attributes(&mut master, &mut output, Some(b"\x1b[?64;4;22c"), |bytes| {
+        screen_text(bytes).contains("Playing")
+    });
+
+    let before = output.len();
+    master.write_all(b"a").unwrap();
+    read_until(&mut master, &mut output, |bytes| {
+        screen_text(bytes).contains("Cover: Half blocks")
+    });
+    assert!(!has_sixel_since(&output, before));
+    assert!(screen_text(&output).contains('▀'));
+
+    click_label(&mut master, &mut output, "a Cover");
+    read_until(&mut master, &mut output, |bytes| {
+        screen_text(bytes).contains("Cover: Sixel") && has_sixel_since(bytes, before)
+    });
+    master.write_all(b"a").unwrap();
+    read_until(&mut master, &mut output, |bytes| {
+        let screen = screen_text(bytes);
+        screen.contains("Cover: Braille") && screen.contains('\u{2800}')
+    });
+    master.write_all(b"a").unwrap();
+    read_until(&mut master, &mut output, |bytes| {
+        screen_text(bytes).contains("Cover: Quadrants")
+    });
+}
+
+#[test]
+fn tui_skips_sixel_cover_when_the_terminal_does_not_advertise_it() {
+    let cover_track = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tagged.flac");
+    let (_fixture, mut master) =
+        spawn_player(&["--no-wave", "--cover", "sixel", "--file", cover_track]);
+    let mut output = Vec::new();
+    read_until_with_attributes(&mut master, &mut output, Some(b"\x1b[?64;22c"), |bytes| {
+        screen_text(bytes).contains("Playing")
+    });
+    assert!(output.windows(3).any(|chunk| chunk == b"\x1b[c"));
+    for mode in ["Half blocks", "Braille", "Quadrants"] {
+        master.write_all(b"a").unwrap();
+        read_until(&mut master, &mut output, |bytes| {
+            screen_text(bytes).contains(&format!("Cover: {mode}"))
+        });
+    }
+    assert!(!has_sixel_since(&output, 0));
 }
 
 #[test]
