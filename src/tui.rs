@@ -212,7 +212,7 @@ pub fn run(
         } else {
             None
         };
-        let artwork_changed = artwork.update(cover.as_ref());
+        let artwork_changed = artwork.update(cover);
         dirty |= artwork_changed;
         if artwork_changed {
             scene = None;
@@ -559,7 +559,7 @@ pub fn run(
             #[cfg(not(any(target_os = "macos", windows)))]
             media_controls.update(&engine);
             #[cfg(any(target_os = "macos", windows))]
-            media_controls.update(&engine, artwork.image(engine.media_cover().as_ref()));
+            media_controls.update(&engine, artwork.image(engine.media_cover()));
             last_media_controls = Instant::now();
         }
         if view.wants_frames(&engine, visual_enabled.then_some(&visual))

@@ -209,16 +209,16 @@ fn queued_request_after_change(next: Option<&str>, cached: bool) -> Option<Strin
         }
     });
     let mut artwork = Artwork::new().unwrap();
-    artwork.update(Some(&CoverSource::Remote(format!("{base}/a"))));
+    artwork.update(Some(CoverSource::Remote(&format!("{base}/a"))));
     assert_eq!(observed.recv_timeout(Duration::from_secs(3)).unwrap(), "/a");
-    artwork.update(Some(&CoverSource::Remote(format!("{base}/b"))));
+    artwork.update(Some(CoverSource::Remote(&format!("{base}/b"))));
     let next = next.map(|path| CoverSource::Remote(format!("{base}{path}")));
     if cached {
         artwork
             .cache
             .push_back((next.clone().unwrap(), Arc::new(RgbImage::new(2, 2))));
     }
-    artwork.update(next.as_ref());
+    artwork.update(next.as_ref().map(CoverSource::as_str));
     release.send(()).unwrap();
     let second = observed.recv_timeout(Duration::from_secs(3)).ok();
     drop(artwork);

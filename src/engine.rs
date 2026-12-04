@@ -1493,7 +1493,7 @@ impl Engine {
     pub fn media_track(&self) -> Option<&Track> {
         self.track().or(self.selected.as_ref())
     }
-    pub fn media_cover(&self) -> Option<crate::artwork::CoverSource> {
+    pub fn media_cover(&self) -> Option<crate::artwork::CoverSource<&str>> {
         let track = self.media_track()?;
         let url = track.cover_url.as_deref()?;
         if let Some(file_url) = url.strip_prefix(crate::local_metadata::COVER_PREFIX) {
@@ -1505,10 +1505,9 @@ impl Engine {
             if source != "local" || file_url != track.id {
                 return None;
             }
-            let path = url::Url::parse(file_url).ok()?.to_file_path().ok()?;
-            return Some(crate::artwork::CoverSource::Embedded(path));
+            return Some(crate::artwork::CoverSource::Embedded(file_url));
         }
-        crate::backend::remote_cover_url(url).map(crate::artwork::CoverSource::Remote)
+        Some(crate::artwork::CoverSource::Remote(url))
     }
     pub fn playback_status(&self) -> &'static str {
         if self.stopped
@@ -2748,7 +2747,7 @@ mod tests {
         assert_eq!(
             engine.media_cover(),
             Some(crate::artwork::CoverSource::Remote(
-                "https://cdn.example/cover.jpg".into()
+                "https://cdn.example/cover.jpg"
             ))
         );
 
@@ -2761,12 +2760,12 @@ mod tests {
 
         let mut local = track(4);
         local.source = "local".into();
-        local.id = tagged_url;
+        local.id = tagged_url.clone();
         local.cover_url = Some(embedded_tagged);
         engine.selected = Some(local);
         assert_eq!(
             engine.media_cover(),
-            Some(crate::artwork::CoverSource::Embedded(tagged))
+            Some(crate::artwork::CoverSource::Embedded(tagged_url.as_str()))
         );
         engine
             .shutdown()

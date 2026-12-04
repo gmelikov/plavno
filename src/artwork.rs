@@ -3,7 +3,6 @@ use ratatui::{buffer::Buffer, layout::Rect, style::Color};
 use std::{
     collections::VecDeque,
     io::Cursor,
-    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         mpsc::{self, Receiver},
@@ -11,10 +10,28 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CoverSource {
-    Remote(String),
-    Embedded(PathBuf),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoverSource<S = String> {
+    Remote(S),
+    Embedded(S),
+}
+
+impl<S: AsRef<str>> CoverSource<S> {
+    fn as_str(&self) -> CoverSource<&str> {
+        match self {
+            Self::Remote(url) => CoverSource::Remote(url.as_ref()),
+            Self::Embedded(url) => CoverSource::Embedded(url.as_ref()),
+        }
+    }
+}
+
+impl CoverSource<&str> {
+    fn into_owned(self) -> CoverSource {
+        match self {
+            Self::Remote(url) => CoverSource::Remote(url.to_owned()),
+            Self::Embedded(url) => CoverSource::Embedded(url.to_owned()),
+        }
+    }
 }
 
 type Cover = Arc<RgbImage>;
@@ -86,16 +103,16 @@ impl Artwork {
         })
     }
 
-    pub fn update(&mut self, source: Option<&CoverSource>) -> bool {
+    pub fn update(&mut self, source: Option<CoverSource<&str>>) -> bool {
         let mut changed = false;
-        if self.wanted.as_ref() != source {
-            self.wanted = source.cloned();
+        if self.wanted.as_ref().map(CoverSource::as_str) != source {
+            self.wanted = source.map(CoverSource::into_owned);
             self.submitted = None;
             self.requests.pending.lock().unwrap().source = None;
             self.image = self
                 .cache
                 .iter()
-                .find(|(key, _)| Some(key) == source)
+                .find(|(key, _)| Some(key.as_str()) == source)
                 .map(|(_, image)| image.clone());
             self.raster = None;
             changed = true;
@@ -170,9 +187,9 @@ impl Artwork {
     }
 
     #[cfg(any(target_os = "macos", windows))]
-    pub fn image(&self, source: Option<&CoverSource>) -> Option<&Arc<RgbImage>> {
+    pub fn image(&self, source: Option<CoverSource<&str>>) -> Option<&Arc<RgbImage>> {
         // The engine may have changed tracks before the artwork worker was polled.
-        (self.wanted.as_ref() == source)
+        (self.wanted.as_ref().map(CoverSource::as_str) == source)
             .then_some(self.image.as_ref())
             .flatten()
     }
@@ -189,8 +206,9 @@ impl Drop for Artwork {
 
 fn fetch(http: &ureq::Agent, source: &CoverSource) -> Option<RgbImage> {
     match source {
-        CoverSource::Embedded(path) => {
-            let metadata = crate::local_metadata::read(path).ok()?;
+        CoverSource::Embedded(url) => {
+            let path = url::Url::parse(url).ok()?.to_file_path().ok()?;
+            let metadata = crate::local_metadata::read(&path).ok()?;
             decode(metadata.cover.as_deref()?)
         }
         CoverSource::Remote(url) => {
@@ -452,14 +470,10 @@ mod tests {
     #[cfg(any(target_os = "macos", windows))]
     fn now_playing_does_not_receive_the_previous_tracks_cover() {
         let artwork = artwork(RgbImage::new(2, 2));
+        assert!(artwork.image(Some(CoverSource::Remote("cover"))).is_some());
         assert!(
             artwork
-                .image(Some(&CoverSource::Remote("cover".into())))
-                .is_some()
-        );
-        assert!(
-            artwork
-                .image(Some(&CoverSource::Remote("next-cover".into())))
+                .image(Some(CoverSource::Remote("next-cover")))
                 .is_none()
         );
         assert!(artwork.image(None).is_none());
@@ -470,15 +484,15 @@ mod tests {
         let mut artwork = artwork(RgbImage::new(2, 2));
         let (sender, receiver) = mpsc::sync_channel(1);
         artwork.replies = receiver;
-        let old = CoverSource::Remote("old-cover".into());
-        let new = CoverSource::Remote("new-cover".into());
+        let old = CoverSource::Remote("old-cover");
+        let new = CoverSource::Remote("new-cover");
         sender
-            .send((old.clone(), Some(Arc::new(RgbImage::new(3, 3)))))
+            .send((old.into_owned(), Some(Arc::new(RgbImage::new(3, 3)))))
             .unwrap();
-        artwork.update(Some(&new));
+        artwork.update(Some(new));
         assert!(artwork.image.is_none());
         assert!(artwork.raster.is_none());
-        artwork.update(Some(&old));
+        artwork.update(Some(old));
         assert_eq!(artwork.image.as_ref().unwrap().dimensions(), (3, 3));
         artwork.update(None);
         assert!(artwork.image.is_none());
@@ -506,11 +520,12 @@ mod tests {
         for extension in ["flac", "mp3", "m4a", "ogg"] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("tests/fixtures/tagged.{extension}"));
-            let source = CoverSource::Embedded(path);
+            let url = url::Url::from_file_path(path).unwrap();
+            let source = CoverSource::Embedded(url.as_str());
             let mut artwork = Artwork::new().unwrap();
             let start = Instant::now();
             while artwork.image.is_none() {
-                artwork.update(Some(&source));
+                artwork.update(Some(source));
                 assert!(start.elapsed() < Duration::from_secs(3), "{extension}");
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -518,7 +533,7 @@ mod tests {
             assert_eq!(image.dimensions(), (192, 192), "{extension}");
             assert_eq!(image.get_pixel(0, 0).0, [20, 40, 60], "{extension}");
             artwork.update(None);
-            artwork.update(Some(&source));
+            artwork.update(Some(source));
             assert!(Arc::ptr_eq(&image, artwork.image.as_ref().unwrap()));
             assert!(artwork.submitted.is_none());
         }
@@ -544,22 +559,32 @@ mod tests {
         assert!(
             fetch(
                 &http,
-                &CoverSource::Embedded(PathBuf::from("/nonexistent/plavno.flac")),
+                &CoverSource::Embedded("file:///nonexistent/plavno.flac".into()),
             )
             .is_none()
         );
         assert!(
             fetch(
                 &http,
-                &CoverSource::Embedded(PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+                &CoverSource::Embedded(
+                    url::Url::from_file_path(env!("CARGO_MANIFEST_DIR"))
+                        .unwrap()
+                        .into()
+                ),
             )
             .is_none()
         );
         #[cfg(unix)]
-        assert!(fetch(&http, &CoverSource::Embedded(PathBuf::from("/dev/zero"))).is_none());
+        assert!(fetch(&http, &CoverSource::Embedded("file:///dev/zero".into())).is_none());
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/silence.flac");
-        assert!(fetch(&http, &CoverSource::Embedded(path)).is_none());
+        assert!(
+            fetch(
+                &http,
+                &CoverSource::Embedded(url::Url::from_file_path(path).unwrap().into())
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -600,10 +625,10 @@ mod tests {
             stream.write_all(encoded.get_ref()).unwrap();
         });
         let mut artwork = Artwork::new().unwrap();
-        let source = CoverSource::Remote(url);
+        let source = CoverSource::Remote(url.as_str());
         let start = Instant::now();
         while artwork.image.is_none() {
-            artwork.update(Some(&source));
+            artwork.update(Some(source));
             assert!(
                 start.elapsed() < Duration::from_secs(3),
                 "Cover loading timed out"
@@ -613,7 +638,7 @@ mod tests {
         serving.join().unwrap();
         let image = artwork.image.as_ref().unwrap().clone();
         artwork.update(None);
-        artwork.update(Some(&source));
+        artwork.update(Some(source));
         assert!(Arc::ptr_eq(&image, artwork.image.as_ref().unwrap()));
         assert!(
             artwork.submitted.is_none(),
