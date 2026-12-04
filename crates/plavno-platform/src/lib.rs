@@ -9,22 +9,32 @@ use std::os::windows::io::AsRawHandle as PipeHandle;
 pub fn wait_readable(pipe: &impl PipeHandle, timeout: std::time::Duration) -> io::Result<bool> {
     #[cfg(unix)]
     {
-        let mut poll = libc::pollfd {
-            fd: pipe.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe {
-            libc::poll(
-                &mut poll,
-                1,
-                timeout.as_millis().min(i32::MAX as u128) as i32,
-            )
-        };
-        if ready < 0 {
-            return Err(io::Error::last_os_error());
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let millis = if remaining.is_zero() {
+                0
+            } else {
+                remaining.as_millis().clamp(1, i32::MAX as u128) as i32
+            };
+            let mut poll = libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut poll, 1, millis) };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                return Err(error);
+            }
+            return Ok(ready > 0);
         }
-        Ok(ready > 0)
     }
     #[cfg(windows)]
     {
@@ -148,7 +158,7 @@ fn home(xdg: &str, windows: &str, unix: &str) -> io::Result<std::path::PathBuf> 
             .filter(|s| !s.is_empty())
             .map(Into::into)
     };
-    if let Some(path) = env(xdg) {
+    if let Some(path) = env(xdg).filter(|path: &std::path::PathBuf| path.is_absolute()) {
         return Ok(path);
     }
     #[cfg(windows)]
@@ -159,4 +169,26 @@ fn home(xdg: &str, windows: &str, unix: &str) -> io::Result<std::path::PathBuf> 
     env("HOME")
         .map(|path: std::path::PathBuf| path.join(unix))
         .ok_or_else(|| io::Error::other("User data directory is not set"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_readable_respects_timeout_and_readiness() {
+        use std::{
+            io::Write,
+            os::fd::{FromRawFd, OwnedFd},
+            time::Duration,
+        };
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let reader = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let mut writer = unsafe { fs::File::from_raw_fd(fds[1]) };
+        assert!(!wait_readable(&reader, Duration::from_millis(15)).unwrap());
+        writer.write_all(b"x").unwrap();
+        assert!(wait_readable(&reader, Duration::from_millis(100)).unwrap());
+    }
 }

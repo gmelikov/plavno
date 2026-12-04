@@ -1,11 +1,12 @@
 use std::{
     io,
     ops::{Deref, DerefMut},
-    process::{Child, Command},
+    process::{Child, Command, ExitStatus},
 };
 
 pub struct Process {
     child: Child,
+    reaped: bool,
     #[cfg(windows)]
     _job: Job,
 }
@@ -41,18 +42,40 @@ impl Process {
         let _ = &mut child;
         Ok(Self {
             child,
+            reaped: false,
             #[cfg(windows)]
             _job: job,
         })
     }
 
-    pub fn terminate(&mut self) {
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
         }
+        Ok(status)
+    }
+
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait()?;
+        self.reaped = true;
+        Ok(status)
+    }
+
+    pub fn terminate(&mut self) {
         #[cfg(windows)]
         self._job.terminate();
+        if self.reaped {
+            return;
+        }
+        #[cfg(unix)]
+        if let Ok(pid) = i32::try_from(self.child.id())
+            && pid > 0
+        {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
         let _ = self.child.kill();
     }
 }
@@ -66,7 +89,8 @@ fn resume(pid: u32) -> io::Result<()> {
     };
     unsafe {
         // std::process does not expose its main thread handle on stable Rust.
-        // The process is suspended, so it has exactly one thread at this point.
+        // Resume every thread owned by the suspended child in case another tool
+        // injected an extra thread before this snapshot ran.
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snapshot == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
@@ -75,6 +99,7 @@ fn resume(pid: u32) -> io::Result<()> {
         let mut entry: THREADENTRY32 = std::mem::zeroed();
         entry.dwSize = size_of::<THREADENTRY32>() as u32;
         crate::windows::check(Thread32First(snapshot.as_raw_handle(), &mut entry))?;
+        let mut resumed = false;
         loop {
             if entry.th32OwnerProcessID == pid {
                 let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
@@ -85,10 +110,14 @@ fn resume(pid: u32) -> io::Result<()> {
                 if ResumeThread(thread.as_raw_handle()) == u32::MAX {
                     return Err(io::Error::last_os_error());
                 }
-                return Ok(());
+                resumed = true;
             }
             if Thread32Next(snapshot.as_raw_handle(), &mut entry) == 0 {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                if resumed {
+                    return Ok(());
+                }
+                return Err(error);
             }
         }
     }
@@ -96,8 +125,10 @@ fn resume(pid: u32) -> io::Result<()> {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        self.terminate();
-        let _ = self.child.wait();
+        if !self.reaped {
+            self.terminate();
+            let _ = self.wait();
+        }
     }
 }
 
@@ -110,6 +141,22 @@ impl Deref for Process {
 impl DerefMut for Process {
     fn deref_mut(&mut self) -> &mut Child {
         &mut self.child
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn reaped_process_does_not_re_signal_its_process_group() {
+        let mut command = Command::new("true");
+        let mut process = Process::spawn(&mut command).unwrap();
+        assert!(process.wait().unwrap().success());
+        assert!(process.reaped);
+        process.terminate();
+        assert!(process.try_wait().unwrap().is_some());
     }
 }
 

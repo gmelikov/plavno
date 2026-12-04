@@ -69,7 +69,9 @@ enum Action {
 }
 
 fn dispatch(action: Action, state: &Mutex<Option<Snapshot>>, events: &Sender<Event>) {
-    let state = state.lock().unwrap();
+    let Ok(state) = state.lock() else {
+        return;
+    };
     let Some(state) = state.as_ref() else {
         return;
     };
@@ -102,13 +104,13 @@ fn dispatch(action: Action, state: &Mutex<Option<Snapshot>>, events: &Sender<Eve
     let _ = events.send(Event::Control(command));
 }
 
-pub struct Runtime;
+pub struct Runtime(std::marker::PhantomData<*const ()>);
 impl Runtime {
     pub fn new() -> Result<Self> {
         unsafe {
             RoInitialize(RO_INIT_MULTITHREADED)?;
         }
-        Ok(Self)
+        Ok(Self(std::marker::PhantomData))
     }
 }
 impl Drop for Runtime {
@@ -274,7 +276,10 @@ impl MediaControls {
     pub fn poll(&self) {
         unsafe {
             let mut message = MSG::default();
-            while PeekMessageW(&mut message, self._window.hwnd, 0, 0, PM_REMOVE).as_bool() {
+            for _ in 0..64 {
+                if !PeekMessageW(&mut message, self._window.hwnd, 0, 0, PM_REMOVE).as_bool() {
+                    break;
+                }
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }

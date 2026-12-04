@@ -3,14 +3,14 @@ use std::{
     io,
     os::windows::{
         ffi::OsStrExt,
-        io::{FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
     ptr,
 };
 pub use windows_sys as sys;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, LocalFree},
+    Foundation::{HANDLE, LocalFree},
     Security::{Authorization::*, *},
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -44,19 +44,30 @@ fn with_user<T>(f: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T> {
             TOKEN_QUERY,
             &mut token,
         ))?;
+        let token = owned(token);
         let mut size = 0;
-        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut size);
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            ptr::null_mut(),
+            0,
+            &mut size,
+        );
+        if (size as usize) < size_of::<TOKEN_USER>() {
+            return Err(io::Error::other("Invalid Windows token user buffer"));
+        }
         // usize storage provides the alignment required by TOKEN_USER.
         let mut bytes = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-        let result = check(GetTokenInformation(
-            token,
+        check(GetTokenInformation(
+            token.as_raw_handle(),
             TokenUser,
             bytes.as_mut_ptr().cast(),
             size,
             &mut size,
-        ));
-        CloseHandle(token);
-        result?;
+        ))?;
+        if (size as usize) < size_of::<TOKEN_USER>() {
+            return Err(io::Error::other("Invalid Windows token user buffer"));
+        }
         f((*(bytes.as_ptr().cast::<TOKEN_USER>())).User.Sid)
     }
 }
@@ -114,14 +125,14 @@ pub fn private_acl(path: &Path) -> io::Result<bool> {
         for index in 0..(*acl).AceCount {
             let mut ace = ptr::null_mut();
             check(GetAce(acl, index as u32, &mut ace))?;
-            let header = &*ace.cast::<ACE_HEADER>();
-            if header.AceType
-                != windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE as u8
+            let ace_type = (*ace.cast::<ACE_HEADER>()).AceType;
+            if ace_type != windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE as u8
             {
                 return Ok(false);
             }
-            let ace = &*ace.cast::<ACCESS_ALLOWED_ACE>();
-            let sid = (&ace.SidStart as *const u32).cast_mut().cast();
+            let sid = ptr::addr_of!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart)
+                .cast_mut()
+                .cast();
             if EqualSid(sid, user) != 0 {
                 allowed = true;
             } else if IsWellKnownSid(sid, WinLocalSystemSid) == 0

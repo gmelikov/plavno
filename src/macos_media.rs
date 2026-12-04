@@ -98,7 +98,9 @@ fn dispatch(
     snapshot: &Mutex<Option<Snapshot>>,
     events: &Sender<Event>,
 ) -> MPRemoteCommandHandlerStatus {
-    let state = snapshot.lock().unwrap();
+    let Ok(state) = snapshot.lock() else {
+        return MPRemoteCommandHandlerStatus::CommandFailed;
+    };
     let Some(state) = state.as_ref() else {
         return MPRemoteCommandHandlerStatus::NoActionableNowPlayingItem;
     };
@@ -162,71 +164,73 @@ impl MediaControls {
     }
 
     fn create(initial: Snapshot, events: Sender<Event>) -> Result<Self> {
-        let marker =
-            MainThreadMarker::new().context("macOS media controls require the main thread")?;
-        let application = NSApplication::sharedApplication(marker);
-        application.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        application.finishLaunching();
-        let snapshot = Arc::new(Mutex::new(Some(initial)));
-        let mut bindings = Vec::new();
-        // All Objective-C objects stay on the main thread. Remote blocks only enqueue
-        // commands; neither the audio engine nor the UI is called from a Cocoa callback.
-        unsafe {
-            let commands = MPRemoteCommandCenter::sharedCommandCenter();
-            let entries = [
-                (commands.playCommand(), Action::Play),
-                (commands.pauseCommand(), Action::Pause),
-                (commands.togglePlayPauseCommand(), Action::Toggle),
-                (commands.stopCommand(), Action::Stop),
-                (commands.nextTrackCommand(), Action::Next),
-                (commands.previousTrackCommand(), Action::Previous),
-            ];
-            for (command, action) in entries {
+        autoreleasepool(|_| {
+            let marker =
+                MainThreadMarker::new().context("macOS media controls require the main thread")?;
+            let application = NSApplication::sharedApplication(marker);
+            application.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            application.finishLaunching();
+            let snapshot = Arc::new(Mutex::new(Some(initial)));
+            let mut bindings = Vec::new();
+            // All Objective-C objects stay on the main thread. Remote blocks only enqueue
+            // commands; neither the audio engine nor the UI is called from a Cocoa callback.
+            unsafe {
+                let commands = MPRemoteCommandCenter::sharedCommandCenter();
+                let entries = [
+                    (commands.playCommand(), Action::Play),
+                    (commands.pauseCommand(), Action::Pause),
+                    (commands.togglePlayPauseCommand(), Action::Toggle),
+                    (commands.stopCommand(), Action::Stop),
+                    (commands.nextTrackCommand(), Action::Next),
+                    (commands.previousTrackCommand(), Action::Previous),
+                ];
+                for (command, action) in entries {
+                    Self::bind(
+                        &mut bindings,
+                        command,
+                        snapshot.clone(),
+                        events.clone(),
+                        move |_| Some(action),
+                    );
+                }
                 Self::bind(
                     &mut bindings,
-                    command,
+                    Retained::into_super(commands.changePlaybackPositionCommand()),
                     snapshot.clone(),
                     events.clone(),
-                    move |_| Some(action),
+                    |event| {
+                        event
+                            .downcast_ref::<MPChangePlaybackPositionCommandEvent>()
+                            .map(|event| Action::Position(event.positionTime()))
+                    },
                 );
+                let rate = commands.changePlaybackRateCommand();
+                let rates = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0].map(NSNumber::new_f64);
+                rate.setSupportedPlaybackRates(&NSArray::from_retained_slice(&rates));
+                Self::bind(
+                    &mut bindings,
+                    Retained::into_super(rate),
+                    snapshot.clone(),
+                    events,
+                    |event| {
+                        event
+                            .downcast_ref::<MPChangePlaybackRateCommandEvent>()
+                            .map(|event| Action::Rate(f64::from(event.playbackRate())))
+                    },
+                );
+                let controls = Self {
+                    _application: application,
+                    center: MPNowPlayingInfoCenter::defaultCenter(),
+                    bindings,
+                    snapshot,
+                    last: RefCell::new(None),
+                    artwork: RefCell::new(None),
+                };
+                let state = controls.snapshot.lock().unwrap().as_ref().unwrap().clone();
+                controls.publish(state, None);
+                Ok(controls)
             }
-            Self::bind(
-                &mut bindings,
-                Retained::into_super(commands.changePlaybackPositionCommand()),
-                snapshot.clone(),
-                events.clone(),
-                |event| {
-                    event
-                        .downcast_ref::<MPChangePlaybackPositionCommandEvent>()
-                        .map(|event| Action::Position(event.positionTime()))
-                },
-            );
-            let rate = commands.changePlaybackRateCommand();
-            let rates = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0].map(NSNumber::new_f64);
-            rate.setSupportedPlaybackRates(&NSArray::from_retained_slice(&rates));
-            Self::bind(
-                &mut bindings,
-                Retained::into_super(rate),
-                snapshot.clone(),
-                events,
-                |event| {
-                    event
-                        .downcast_ref::<MPChangePlaybackRateCommandEvent>()
-                        .map(|event| Action::Rate(f64::from(event.playbackRate())))
-                },
-            );
-            let controls = Self {
-                _application: application,
-                center: MPNowPlayingInfoCenter::defaultCenter(),
-                bindings,
-                snapshot,
-                last: RefCell::new(None),
-                artwork: RefCell::new(None),
-            };
-            let state = controls.snapshot.lock().unwrap().as_ref().unwrap().clone();
-            controls.publish(state, None);
-            Ok(controls)
-        }
+        })
     }
 
     unsafe fn bind(
@@ -340,11 +344,16 @@ fn make_artwork(image: &RgbImage) -> Option<Retained<MPMediaItemArtwork>> {
     image::DynamicImage::ImageRgb8(image.clone())
         .write_to(&mut bytes, image::ImageFormat::Png)
         .ok()?;
-    let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes.get_ref()))?;
-    let size = image.size();
-    // The immutable image is retained by the copied block for as long as MediaPlayer
-    // needs it, including artwork requests arriving after the track has changed.
-    let handler = RcBlock::new(move |_: NSSize| NonNull::from(&*image));
+    let png = bytes.into_inner();
+    let probe = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png))?;
+    let size = probe.size();
+    // Construct a fresh autoreleased NSImage per request so MediaPlayer background
+    // threads never share a mutable NSImage or observe a dangling pointer on teardown.
+    let handler = RcBlock::new(move |_: NSSize| {
+        let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png))
+            .unwrap_or_else(|| NSImage::initWithSize(NSImage::alloc(), size));
+        unsafe { NonNull::new_unchecked(Retained::autorelease_return(image)) }
+    });
     Some(unsafe {
         MPMediaItemArtwork::initWithBoundsSize_requestHandler(
             MPMediaItemArtwork::alloc(),
@@ -356,13 +365,17 @@ fn make_artwork(image: &RgbImage) -> Option<Retained<MPMediaItemArtwork>> {
 
 impl Drop for MediaControls {
     fn drop(&mut self) {
-        *self.snapshot.lock().unwrap() = None;
-        self.bindings.clear();
-        unsafe {
-            self.center.setNowPlayingInfo(None);
-            self.center
-                .setPlaybackState(MPNowPlayingPlaybackState::Stopped);
-        }
+        autoreleasepool(|_| {
+            if let Ok(mut snapshot) = self.snapshot.lock() {
+                *snapshot = None;
+            }
+            self.bindings.clear();
+            unsafe {
+                self.center.setNowPlayingInfo(None);
+                self.center
+                    .setPlaybackState(MPNowPlayingPlaybackState::Stopped);
+            }
+        });
     }
 }
 
