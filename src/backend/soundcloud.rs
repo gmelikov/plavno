@@ -55,7 +55,8 @@ impl SoundCloud {
             self.token = config["token"].as_str().map(str::to_owned);
             if let Some(path) = config["cookies"].as_str() {
                 self.cookies = web::Cookies::read(Path::new(path))?;
-                self.cookies.seed_agent(&self.http)?;
+                self.cookies
+                    .seed_agent_for(&self.http, &["soundcloud.com"])?;
                 if self.token.is_none() {
                     self.token = self
                         .cookies

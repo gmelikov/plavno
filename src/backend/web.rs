@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     path::Path,
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -81,8 +82,9 @@ pub fn user_agent(profile: &Value) -> Result<String> {
 }
 
 pub fn text(value: &str) -> String {
-    let stripped = regex_lite::Regex::new("<[^>]*>")
-        .unwrap()
+    static TAGS: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let stripped = TAGS
+        .get_or_init(|| regex_lite::Regex::new("<[^>]*>").unwrap())
         .replace_all(value, "");
     html_escape::decode_html_entities(&stripped).into_owned()
 }
@@ -118,8 +120,10 @@ pub fn youtube_fallbacks(address: &str) -> Vec<String> {
     let Ok(url) = url::Url::parse(address) else {
         return vec![];
     };
-    let host =
-        regex_lite::Regex::new(r"^(rr?)([0-9]+)---(sn-[a-zA-Z0-9-]+)\.googlevideo\.com$").unwrap();
+    static HOST: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let host = HOST.get_or_init(|| {
+        regex_lite::Regex::new(r"^(rr?)([0-9]+)---(sn-[a-zA-Z0-9-]+)\.googlevideo\.com$").unwrap()
+    });
     let Some(parts) = url
         .host_str()
         .and_then(|host_name| host.captures(host_name))
@@ -139,7 +143,8 @@ pub fn youtube_fallbacks(address: &str) -> Vec<String> {
     if server.is_empty() || server.len() > 3 || !server.bytes().all(|b| b.is_ascii_digit()) {
         return vec![];
     }
-    let node = regex_lite::Regex::new(r"^sn-[a-zA-Z0-9-]+$").unwrap();
+    static NODE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let node = NODE.get_or_init(|| regex_lite::Regex::new(r"^sn-[a-zA-Z0-9-]+$").unwrap());
     let mut fallbacks = Vec::new();
     for candidate in nodes
         .split(',')
@@ -245,16 +250,20 @@ impl Cookies {
             }
             let fields: Vec<_> = line.splitn(7, '\t').collect();
             ensure!(fields.len() == 7, "Invalid Netscape cookie file");
+            let domain = fields[0].trim_start_matches('.').to_ascii_lowercase();
+            let path = fields[2];
             ensure!(
                 !fields[5].is_empty()
-                    && !fields[5].contains([';', '\r', '\n'])
-                    && !fields[6].contains([';', '\r', '\n']),
+                    && !fields[5].contains(';')
+                    && !fields[5].chars().any(char::is_control)
+                    && !fields[6].contains(';')
+                    && !fields[6].chars().any(char::is_control),
                 "Invalid cookie value"
             );
             cookies.push(Cookie {
-                domain: fields[0].trim_start_matches('.').to_ascii_lowercase(),
+                domain,
                 subdomains: fields[1] == "TRUE",
-                path: fields[2].into(),
+                path: path.into(),
                 secure: fields[3] == "TRUE",
                 expires: if fields[4].is_empty() {
                     0
@@ -290,16 +299,30 @@ impl Cookies {
             .join("; "))
     }
 
-    pub fn seed_agent(&self, agent: &ureq::Agent) -> Result<()> {
+    pub fn seed_agent_for(&self, agent: &ureq::Agent, domains: &[&str]) -> Result<()> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let mut jar = agent.cookie_jar_lock();
         for cookie in &self.0 {
             if cookie.expires != 0 && cookie.expires <= now {
                 continue;
             }
-            let uri: ureq::http::Uri = format!("https://{}{}", cookie.domain, cookie.path)
-                .parse()
-                .map_err(|_| anyhow::anyhow!("Invalid cookie origin"))?;
+            if !domains.iter().any(|target| {
+                cookie.domain == *target
+                    || cookie
+                        .domain
+                        .strip_suffix(target)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            }) || !cookie.path.starts_with('/')
+                || cookie.path.contains(';')
+                || cookie.path.chars().any(char::is_control)
+            {
+                continue;
+            }
+            let Ok(uri) =
+                format!("https://{}{}", cookie.domain, cookie.path).parse::<ureq::http::Uri>()
+            else {
+                continue;
+            };
             let mut value = format!("{}={}; Path={}", cookie.name, cookie.value, cookie.path);
             if cookie.subdomains {
                 value.push_str(&format!("; Domain={}", cookie.domain));
@@ -316,13 +339,30 @@ impl Cookies {
             {
                 continue;
             }
-            let parsed = ureq::Cookie::parse(value, &uri)
-                .map_err(|_| anyhow::anyhow!("Invalid session cookie"))?;
-            jar.insert(parsed, &uri)
-                .map_err(|_| anyhow::anyhow!("Invalid session cookie scope"))?;
+            if let Ok(parsed) = ureq::Cookie::parse(value, &uri) {
+                let _ = jar.insert(parsed, &uri);
+            }
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cookie_jar_only_seeds_the_requested_domains_and_valid_paths() {
+    let cookies = Cookies::parse(concat!(
+        ".vk.ru\tTRUE\t/\tTRUE\t0\tallowed\t1\n",
+        "api.vk.ru\tFALSE\t/\tTRUE\t0\tsubdomain\t1\n",
+        "other-vk.ru\tTRUE\t/\tTRUE\t0\tunrelated\t1\n",
+        "vk.ru\tTRUE\t/;Domain=other.test\tTRUE\t0\tbad_path\t1\n",
+    ))
+    .unwrap();
+    let agent = ureq::Agent::new_with_defaults();
+    cookies.seed_agent_for(&agent, &["vk.ru"]).unwrap();
+    let jar = agent.cookie_jar_lock();
+    assert!(jar.get("vk.ru", "/", "allowed").is_some());
+    assert!(jar.get("api.vk.ru", "/", "subdomain").is_some());
+    assert_eq!(jar.iter().count(), 2);
 }
 
 #[cfg(test)]

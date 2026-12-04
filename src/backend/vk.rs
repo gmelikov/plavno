@@ -96,7 +96,8 @@ impl Vk {
                 .context("Configure your numeric VK user_id")?;
             ensure!(self.user > 0, "Invalid VK user_id");
             self.load_cookie_cache()?;
-            self.cookies.seed_agent(&self.http)?;
+            self.cookies
+                .seed_agent_for(&self.http, &["vk.ru", "vk.com"])?;
         } else {
             ensure!(
                 config["token"].as_str().is_some_and(|t| !t.is_empty()),
@@ -1178,7 +1179,7 @@ mod tests {
         backend.config = Some(json!({"cookie":"fixture","token":"fixture-expired"}));
         web::Cookies::parse("127.0.0.1\tFALSE\t/\tFALSE\t0\tsession\tfixture-session\n")
             .unwrap()
-            .seed_agent(&backend.http)
+            .seed_agent_for(&backend.http, &["127.0.0.1"])
             .unwrap();
         let track = favorite_track();
         assert_eq!(backend.favorite_state(&track).unwrap(), Some(false));
