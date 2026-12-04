@@ -1096,6 +1096,49 @@ fn tui_shift_replaces_favorites_button_and_restores_it_on_release_and_focus_loss
 }
 
 #[test]
+fn tui_shift_restores_the_entire_favorites_button_over_cover_art() {
+    let cover_track = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tagged.flac");
+    for mode in ["quadrants", "braille", "sixel"] {
+        let (_fixture, mut master) =
+            spawn_player(&["--no-wave", "--cover", mode, "--file", cover_track]);
+        let mut output = Vec::new();
+        read_until_with_attributes(&mut master, &mut output, Some(b"\x1b[?64;4;22c"), |bytes| {
+            let screen = screen_text(bytes);
+            screen.contains("f Favorites")
+                && match mode {
+                    "braille" => screen.contains('\u{2800}'),
+                    "sixel" => has_sixel_since(bytes, 0),
+                    _ => screen.contains('▀'),
+                }
+        });
+        master.write_all(b"\x1b[57441;2u").unwrap();
+        read_until(&mut master, &mut output, |bytes| {
+            screen_text(bytes).contains("F Newest first")
+        });
+        master.write_all(b"\x1b[57441;1:3u").unwrap();
+        read_until(&mut master, &mut output, |bytes| {
+            screen_text(bytes).contains("f Favorites")
+        });
+
+        let label = "f Favorites";
+        let (row, column) = label_position(&output, label).unwrap();
+        let screen = screen_text(&output);
+        let padding: String = screen
+            .lines()
+            .nth(row)
+            .unwrap()
+            .chars()
+            .skip(column - 1 + label.len())
+            .take(4)
+            .collect();
+        assert_eq!(
+            padding, "    ",
+            "{mode}: artwork inside the favorites button"
+        );
+    }
+}
+
+#[test]
 fn tui_compact_layout_keeps_track_text_and_controls_after_resizing() {
     let (mut fixture, mut master) = spawn_player(&[]);
     let mut output = Vec::new();

@@ -627,10 +627,13 @@ impl Controls {
             if button.enabled && style.bg != Some(Color::Cyan) && self.drag.is_none() {
                 shortcut = shortcut.fg(Color::Cyan);
             }
+            // The shorter favorites label must still cover its whole button.
+            let used = button.shortcut.width() + button.label.width() + 2;
+            let trailing = usize::from(rect.width).saturating_sub(used).max(1);
             let label = Line::from(vec![
                 Span::raw(" "),
                 Span::styled(button.shortcut, shortcut),
-                Span::raw(format!(" {} ", button.label)),
+                Span::raw(format!(" {}{:trailing$}", button.label, "")),
             ]);
             frame.render_widget(Paragraph::new(label).style(style), rect);
             self.buttons.push(Button {
