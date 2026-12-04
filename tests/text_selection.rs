@@ -173,13 +173,14 @@ fn spawn_player(args: &[&str]) -> (Fixture, File) {
 }
 
 fn spawn_player_with_state(args: &[&str], state: Option<&Path>) -> (Fixture, File) {
-    spawn_player_with_output_failure(args, state, false)
+    spawn_player_in_pty(args, state, false, true)
 }
 
-fn spawn_player_with_output_failure(
+fn spawn_player_in_pty(
     args: &[&str],
     state: Option<&Path>,
     output_failure: bool,
+    controlling_terminal: bool,
 ) -> (Fixture, File) {
     static NEXT_FIXTURE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let root = std::env::temp_dir().join(format!(
@@ -248,8 +249,10 @@ fn spawn_player_with_output_failure(
         command.env("PLAVNO_TEST_AUDIO_FAIL", "1");
     }
     unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+        command.pre_exec(move || {
+            if libc::setsid() < 0
+                || controlling_terminal && libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0
+            {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -262,7 +265,7 @@ fn spawn_player_with_output_failure(
 #[cfg(feature = "test-audio")]
 #[test]
 fn audio_output_error_storm_exits_once_and_restores_the_terminal() {
-    let (mut fixture, mut master) = spawn_player_with_output_failure(&[], None, true);
+    let (mut fixture, mut master) = spawn_player_in_pty(&[], None, true, true);
     let mut output = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -933,8 +936,12 @@ fn tui_cycles_all_cover_renderers_during_playback() {
 #[test]
 fn tui_skips_sixel_cover_when_the_terminal_does_not_advertise_it() {
     let cover_track = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tagged.flac");
-    let (_fixture, mut master) =
-        spawn_player(&["--no-wave", "--cover", "sixel", "--file", cover_track]);
+    let (_fixture, mut master) = spawn_player_in_pty(
+        &["--no-wave", "--cover", "sixel", "--file", cover_track],
+        None,
+        false,
+        false,
+    );
     let mut output = Vec::new();
     read_until_with_attributes(&mut master, &mut output, Some(b"\x1b[?64;22c"), |bytes| {
         screen_text(bytes).contains("Playing")

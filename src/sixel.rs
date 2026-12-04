@@ -62,35 +62,49 @@ impl CellSize {
 
 #[cfg(unix)]
 pub fn supported() -> bool {
-    use std::{
-        fs::OpenOptions,
-        io::Read,
-        os::fd::AsRawFd,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
 
-    // Probe before the keyboard reader starts. Leave already queued input to it.
-    let Ok(mut tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") else {
-        return false;
+    // Use the TUI's PTY descriptors, even when there is no separate controlling
+    // terminal. Probe before the keyboard reader starts and leave queued input to it.
+    let input = libc::STDIN_FILENO;
+    let waiting = |duration: Duration| {
+        let mut timeout = libc::timeval {
+            tv_sec: duration.as_secs() as libc::time_t,
+            tv_usec: duration.subsec_micros() as libc::suseconds_t,
+        };
+        // The set contains only stdin, well below FD_SETSIZE.
+        unsafe {
+            let mut ready = std::mem::zeroed::<libc::fd_set>();
+            libc::FD_SET(input, &mut ready);
+            libc::select(
+                input + 1,
+                &mut ready,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut timeout,
+            )
+        }
     };
-    let mut fd = libc::pollfd {
-        fd: tty.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let waiting = |fd: &mut libc::pollfd, millis| unsafe { libc::poll(fd, 1, millis) };
-    if waiting(&mut fd, 0) != 0 || tty.write_all(b"\x1b[c").is_err() {
+    let mut output = io::stdout().lock();
+    if waiting(Duration::ZERO) != 0
+        || output
+            .write_all(b"\x1b[c")
+            .and_then(|()| output.flush())
+            .is_err()
+    {
         return false;
     }
+    drop(output);
 
     let deadline = Instant::now() + Duration::from_millis(150);
     let mut reply = [0; 128];
     for i in 0..reply.len() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero()
-            || waiting(&mut fd, left.as_millis() as libc::c_int + 1) <= 0
-            || fd.revents & libc::POLLIN == 0
-            || tty.read(&mut reply[i..=i]).ok() != Some(1)
+            || waiting(left) != 1
+            // Read only one byte so the keyboard reader still receives any input
+            // that follows the reply.
+            || unsafe { libc::read(input, reply[i..=i].as_mut_ptr().cast(), 1) } != 1
         {
             return false;
         }
