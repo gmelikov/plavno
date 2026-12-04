@@ -190,19 +190,22 @@ fn replace_log(path: &Path, entries: &VecDeque<Entry>, last: &[u8]) -> Result<()
         }
         recent.push_front(line);
     }
-    let temp = path.with_file_name(format!(".history-{}", std::process::id()));
+    let parent = path.parent().context("The history directory is not set")?;
+    let temp = crate::config::temp_path(parent, "history");
+    let file = plavno_platform::private_options()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .context("Failed to save history")?;
     let result = (|| -> Result<()> {
-        let file = plavno_platform::private_options()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
         let mut writer = BufWriter::new(file);
         for line in recent {
             writer.write_all(&line)?;
         }
         writer.write_all(last)?;
-        writer.flush()?;
-        drop(writer);
+        let file = writer.into_inner()?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&temp, path)?;
         Ok(())
     })();
@@ -339,15 +342,23 @@ mod tests {
         let legacy = path.with_extension("json");
         let original = serde_json::to_vec(&[entry(1)]).unwrap();
         fs::write(&legacy, &original).unwrap();
-        fs::write(
-            path.with_file_name(format!(".history-{}", std::process::id())),
-            b"existing temporary file",
-        )
-        .unwrap();
+        let mut oversized = entry(2);
+        oversized.track.title = "x".repeat(LOG_BYTES_LIMIT as usize);
 
-        assert!(save_entry(&path, entry(2)).is_err());
+        assert!(save_entry(&path, oversized).is_err());
         assert!(!path.exists());
         assert_eq!(fs::read(&legacy).unwrap(), original);
+
+        let blocked = fixture.0.join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("keep"), b"x").unwrap();
+        assert!(replace_log(&blocked, &VecDeque::new(), b"{}\n").is_err());
+        assert!(
+            fs::read_dir(&fixture.0)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|entry| !entry.file_name().to_string_lossy().starts_with(".history-"))
+        );
     }
 
     #[test]

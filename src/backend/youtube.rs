@@ -214,9 +214,17 @@ impl YouTube {
             if let Some(cookies) = cookies {
                 let cookies = web::Cookies::parse(&cookies)?.netscape();
                 let directory = temporary_path("cookies")?;
-                fs::create_dir(&directory)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    fs::DirBuilder::new().mode(0o700).create(&directory)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::create_dir(&directory)?;
+                    plavno_platform::private_directory(&directory)?;
+                }
                 session.cookies = Some(directory.join("cookies.txt"));
-                plavno_platform::private_directory(&directory)?;
                 plavno_platform::private_options()
                     .write(true)
                     .create_new(true)

@@ -2,7 +2,6 @@ use super::Input;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    fs,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -62,11 +61,7 @@ pub fn fixture_server_with_headers(
 }
 
 pub fn private(path: &Path) -> Result<String> {
-    ensure!(
-        plavno_platform::private_file(path).context("Missing private connection file")?,
-        "Connection files must be private regular files"
-    );
-    fs::read_to_string(path).context("Cannot read connection file")
+    crate::config::read_private(path).context("Cannot read private connection file")
 }
 
 pub fn profile(path: &Path) -> Result<Value> {

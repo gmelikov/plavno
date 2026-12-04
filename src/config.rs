@@ -1,5 +1,10 @@
 use anyhow::{Context, Result, ensure};
-use std::{env, fs, io::Write, path::PathBuf};
+use std::{
+    env, fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 pub const JSON_PROVIDERS: [(&str, &str); 4] = [
     ("soundcloud", "SoundCloud"),
@@ -53,10 +58,18 @@ pub fn backends_with_overrides(
                 allow_repeats: false,
             });
         }
-        Err(_) => services.push(Service {
+        Err(error) => services.push(Service {
             key: "yandex",
             name: "Yandex Music",
-            status: "Connect with: plavno login yandex".into(),
+            status: if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io| io.kind() == io::ErrorKind::NotFound)
+                || error.to_string().contains("plavno login yandex")
+            {
+                "Connect with: plavno login yandex".into()
+            } else {
+                format!("Unavailable: {error:#}")
+            },
             available: false,
             favorites: true,
             favorites_shuffle: true,
@@ -69,7 +82,8 @@ pub fn backends_with_overrides(
         let seed = seed
             .filter(|(source, _)| *source == key)
             .map(|(_, seed)| seed);
-        let ready = plavno_platform::private_file(&path).unwrap_or(false)
+        let profile_state = plavno_platform::private_file(&path);
+        let ready = matches!(profile_state, Ok(true))
             || (seed.is_some() && matches!(key, "ytmusic" | "soundcloud"));
         let youtube_favorites = key == "ytmusic" && YouTube::has_favorites_profile(&path);
         services.push(Service {
@@ -90,6 +104,12 @@ pub fn backends_with_overrides(
                 } else {
                     "Configured · native backend".into()
                 }
+            } else if matches!(profile_state, Ok(false)) {
+                "Profile file must be private and not a symlink".into()
+            } else if let Err(error) = &profile_state
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                format!("Profile unavailable: {error}")
             } else {
                 format!("Connect with: plavno login {key}")
             },
@@ -195,17 +215,68 @@ pub fn login_manual(source: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn save_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn temp_path(parent: &Path, prefix: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut salt = [0u8; 4];
+    let _ = plavno_platform::Random::new().and_then(|mut rng| rng.read_exact(&mut salt));
+    parent.join(format!(
+        ".{prefix}-{}-{seq}-{:08x}",
+        std::process::id(),
+        u32::from_ne_bytes(salt)
+    ))
+}
+
+pub(crate) fn read_private(path: &Path) -> Result<String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.custom_flags(libc::O_NOFOLLOW);
+        let mut file = options.open(path)?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.file_type().is_file() && meta.permissions().mode() & 0o077 == 0,
+            "The file must be a private regular file and must not be a symlink"
+        );
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        Ok(content)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        ensure!(
+            plavno_platform::private_file(path)?,
+            "The file must be a private regular file and must not be a symlink"
+        );
+        options.custom_flags(
+            plavno_platform::windows::sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+        );
+        let mut file = options.open(path)?;
+        ensure!(
+            file.metadata()?.file_type().is_file(),
+            "The file must be a private regular file and must not be a symlink"
+        );
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        Ok(content)
+    }
+}
+
+pub(crate) fn save_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("Missing configuration directory")?;
     plavno_platform::private_directory(parent)?;
-    let temp = parent.join(format!(".profile-{}", std::process::id()));
+    let temp = temp_path(parent, "profile");
+    let mut file = plavno_platform::private_options()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
     let result = (|| -> Result<()> {
-        let mut file = plavno_platform::private_options()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temp, path)?;
         Ok(())
     })();
@@ -226,11 +297,17 @@ pub fn load() -> Result<String> {
         return Ok(token.trim().into());
     }
     let path = token_path()?;
-    ensure!(
-        plavno_platform::private_file(&path).context("To sign in, run: plavno login yandex")?,
-        "The token file must be private and must not be a symlink"
-    );
-    let token = fs::read_to_string(path)?;
+    let token = match read_private(&path) {
+        Ok(token) => token,
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) =>
+        {
+            anyhow::bail!("To sign in, run: plavno login yandex");
+        }
+        Err(error) => return Err(error),
+    };
     ensure!(
         !token.trim().is_empty(),
         "The token is empty; run plavno login yandex"
@@ -240,11 +317,18 @@ pub fn load() -> Result<String> {
 
 pub fn wave_styles() -> Result<std::collections::HashMap<String, crate::backend::WaveStyle>> {
     let path = token_path()?.with_file_name("wave-styles.json");
-    if !path.exists() {
-        return Ok(Default::default());
-    }
-    serde_json::from_str(&crate::backend::web::private(&path)?)
-        .context("Invalid wave style settings")
+    let raw = match read_private(&path) {
+        Ok(raw) => raw,
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(Default::default());
+        }
+        Err(error) => return Err(error),
+    };
+    serde_json::from_str(&raw).context("Invalid wave style settings")
 }
 
 pub fn save_wave_styles(
@@ -261,4 +345,51 @@ pub fn login() -> Result<()> {
     save_private(&path, token.trim().as_bytes())?;
     println!("Token saved to {}", path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_save_private_calls_do_not_collide_in_the_same_directory() {
+        let dir = std::env::temp_dir().join(format!("plavno-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        plavno_platform::private_directory(&dir).unwrap();
+        let workers: Vec<_> = (0..8)
+            .map(|i| {
+                let path = dir.join(format!("file-{i}.json"));
+                std::thread::spawn(move || {
+                    for iter in 0..20 {
+                        save_private(&path, format!("{i}:{iter}").as_bytes()).unwrap();
+                    }
+                    assert_eq!(read_private(&path).unwrap(), format!("{i}:19"));
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_private_rejects_symlinks_and_world_readable_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("plavno-private-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        plavno_platform::private_directory(&dir).unwrap();
+        let target = dir.join("secret.txt");
+        save_private(&target, b"token").unwrap();
+        assert_eq!(read_private(&target).unwrap(), "token");
+
+        let link = dir.join("link.txt");
+        symlink(&target, &link).unwrap();
+        assert!(read_private(&link).is_err());
+
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_private(&target).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

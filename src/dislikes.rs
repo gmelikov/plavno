@@ -4,8 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
+    io::{BufReader, Read},
     path::{Path, PathBuf},
 };
+
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DislikedTrack {
@@ -41,12 +44,14 @@ fn read(path: &Path) -> Result<Vec<DislikedTrack>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).context("Cannot open disliked tracks"),
     };
+    let meta = file.metadata()?;
+    ensure!(meta.file_type().is_file(), "Invalid disliked tracks file");
     ensure!(
-        file.metadata()?.len() <= 16 * 1024 * 1024,
+        meta.len() <= MAX_BYTES,
         "The disliked tracks file is too large"
     );
-    let entries: Vec<DislikedTrack> =
-        serde_json::from_reader(file).context("Cannot read disliked tracks")?;
+    let entries: Vec<DislikedTrack> = serde_json::from_reader(BufReader::new(file.take(MAX_BYTES)))
+        .context("Cannot read disliked tracks")?;
     ensure!(
         entries.iter().all(|entry| !entry.source.is_empty()
             && !entry.track.id.is_empty()
@@ -122,8 +127,12 @@ impl Dislikes {
             entries.push(entry);
         }
         if let Some(path) = &self.path {
-            config::save_private(path, &serde_json::to_vec(&entries)?)
-                .context("Cannot save disliked tracks")?;
+            let encoded = serde_json::to_vec(&entries)?;
+            ensure!(
+                encoded.len() as u64 <= MAX_BYTES,
+                "The disliked tracks file is too large"
+            );
+            config::save_private(path, &encoded).context("Cannot save disliked tracks")?;
         }
         self.replace(entries);
         drop(lock);
