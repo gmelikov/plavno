@@ -26,8 +26,12 @@ env:
 jobs:
   validate:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       sha: ${{ steps.ref.outputs.sha }}
+      release_verified: ${{ steps.release.outputs.verified }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,9 +59,35 @@ jobs:
             fi
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Find a successful Release run for this tag and commit
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ref.outputs.tag }}
+          SHA: ${{ steps.ref.outputs.sha }}
+        run: |
+          set -o pipefail
+          if run_url=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs" \
+            -f event=push -f status=success -f head_sha="$SHA" -f branch="$TAG" |
+            jq -r --arg sha "$SHA" --arg tag "$TAG" '
+              first(.workflow_runs[] | select(
+                .head_sha == $sha and .head_branch == $tag and .event == "push" and .conclusion == "success"
+              )) | .html_url // empty
+            '); then
+            if [[ -n "$run_url" ]]; then
+              echo "verified=true" >> "$GITHUB_OUTPUT"
+              echo "Reusing the successful [Release run]($run_url) for $TAG at $SHA." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "::warning::Could not look up the Release run; running CI before publishing."
+          fi
 
   check:
     needs: validate
+    if: needs.validate.outputs.release_verified != 'true'
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.validate.outputs.sha }}
@@ -65,6 +95,7 @@ jobs:
   publish:
     name: crates.io
     needs: [validate, check]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.check.result == 'success' || (needs.check.result == 'skipped' && needs.validate.outputs.release_verified == 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

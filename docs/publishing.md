@@ -111,8 +111,10 @@ In the crates.io settings for both `plavno` and `plavno-platform`, add a GitHub
 Trusted Publisher for repository `gmelikov/plavno` with workflow filename
 `publish.yml` and an empty GitHub Environment.
 
-The [publishing workflow](../.github/workflows/publish.yml) runs CI for all three packages on Linux, macOS and Windows,
-checks the release commit against `master`, and obtains short-lived tokens through
+The [publishing workflow](../.github/workflows/publish.yml) checks the release
+commit against `master` and runs CI for all three packages on Linux, macOS and
+Windows. A manual publish can reuse a successful Release run triggered by a push
+of the same tag and commit. The publishing job obtains short-lived tokens through
 GitHub OIDC. It publishes the version of `plavno-platform` recorded in the checkout
 if it is missing from crates.io. It then verifies the registry platform package
 against the checkout before packaging and publishing `plavno`.
