@@ -277,9 +277,7 @@ impl YouTube {
             let wait = regex_lite::Regex::new(r"(?i)retry-after[:= ]+([0-9]+)")
                 .unwrap()
                 .captures(&errors)
-                .and_then(|c| c[1].parse::<u64>().ok())
-                .unwrap_or(60)
-                .max(1);
+                .and_then(|c| c[1].parse::<u64>().ok());
             return Err(self.limit(wait)?);
         }
         if !success

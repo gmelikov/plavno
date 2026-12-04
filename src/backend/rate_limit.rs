@@ -62,6 +62,10 @@ pub(super) fn retry_after(header: Option<&str>, now: u64) -> Option<u64> {
     Some(seconds.clamp(1, 86_400))
 }
 
+pub(super) fn fallback_seconds(failures: u32) -> u64 {
+    (60u64 << failures.min(4)).min(900)
+}
+
 pub(super) fn lock_file(path: &Path) -> std::io::Result<File> {
     let parent = path
         .parent()
@@ -180,8 +184,7 @@ impl HttpCooldown {
         if now > state.until.saturating_add(900) {
             state.failures = 0;
         }
-        let wait =
-            retry_after(header, now).unwrap_or_else(|| (60u64 << state.failures.min(4)).min(900));
+        let wait = retry_after(header, now).unwrap_or_else(|| fallback_seconds(state.failures));
         state.until = state.until.max(now.saturating_add(wait));
         state.failures = state.failures.saturating_add(1);
         self.backoff.set(state);
@@ -198,4 +201,18 @@ impl HttpCooldown {
         }
         self.limited(state.until - now)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn retry_after_accepts_seconds_and_http_dates_and_bounds_backoff() {
+    assert_eq!(retry_after(Some("120"), 0), Some(120));
+    assert_eq!(retry_after(Some("99999999999"), 0), Some(86_400));
+    assert_eq!(
+        retry_after(Some("Thu, 01 Jan 1970 00:01:00 GMT"), 10),
+        Some(50)
+    );
+    assert_eq!(retry_after(Some("invalid"), 0), None);
+    assert_eq!(fallback_seconds(0), 60);
+    assert_eq!(fallback_seconds(500), 900);
 }

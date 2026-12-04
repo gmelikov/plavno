@@ -1,6 +1,6 @@
 use super::{
     RateLimited,
-    rate_limit::{lock_file, retry_after},
+    rate_limit::{fallback_seconds, lock_file, retry_after},
     yandex::FileDownload,
 };
 use anyhow::Result;
@@ -184,7 +184,7 @@ impl Cache {
     fn throttle(&mut self, header: Option<&str>, now: u64, cdn: bool) -> RateLimited {
         let explicit = retry_after(header, now);
         let wait = self.update(|state| {
-            let fallback = (60u64 << state.failures.min(4)).min(900);
+            let fallback = fallback_seconds(state.failures);
             let wait = explicit.unwrap_or(fallback).max(1);
             state.failures = state.failures.saturating_add(1);
             state.blocked_until = state.blocked_until.max(now.saturating_add(wait));

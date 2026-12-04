@@ -222,15 +222,38 @@ impl YouTube {
         Ok(())
     }
 
-    pub(super) fn limit(&mut self, wait: u64) -> Result<anyhow::Error> {
-        let wait = wait.max(1);
+    pub(super) fn limit(&mut self, wait: Option<u64>) -> Result<anyhow::Error> {
+        use crate::backend::rate_limit::{fallback_seconds, lock_file};
         let account = self.session()?.account.clone();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        crate::config::save_private(
-            &self.profile.with_file_name("ytmusic-backoff.json"),
-            &serde_json::to_vec(&json!({"account":account,"until":now.saturating_add(wait)}))?,
-        )?;
-        Ok(RateLimited::for_service("YouTube", Duration::from_secs(wait)).into())
+        let path = self.profile.with_file_name("ytmusic-backoff.json");
+        let lock = lock_file(&path).ok();
+        let previous = web::profile(&path)
+            .ok()
+            .filter(|state| state["account"].as_str() == Some(&account));
+        let previous_until = previous
+            .as_ref()
+            .and_then(|state| state["until"].as_u64())
+            .unwrap_or_default();
+        let failures = previous
+            .as_ref()
+            .filter(|_| now <= previous_until.saturating_add(900))
+            .and_then(|state| state["failures"].as_u64())
+            .unwrap_or_default()
+            .min(4) as u32;
+        let wait = wait
+            .map(|seconds| seconds.clamp(1, 86_400))
+            .unwrap_or_else(|| fallback_seconds(failures));
+        let until = now.saturating_add(wait).max(previous_until);
+        if lock.is_some() {
+            let _ = crate::config::save_private(
+                &path,
+                &serde_json::to_vec(
+                    &json!({"account":account,"until":until,"failures":failures + 1}),
+                )?,
+            );
+        }
+        Ok(RateLimited::for_service("YouTube", Duration::from_secs(until - now)).into())
     }
 
     pub(super) fn api(&mut self, endpoint: &str, mut body: Value) -> Result<Value> {
@@ -264,22 +287,11 @@ impl YouTube {
             .map_err(|_| anyhow::anyhow!("YouTube request failed; check your network"))?;
         let status = response.status().as_u16();
         if status == 429 {
-            let wait = response
+            let header = response
                 .headers()
                 .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| {
-                    v.trim().parse::<u64>().ok().or_else(|| {
-                        time::OffsetDateTime::parse(
-                            v.trim(),
-                            &time::format_description::well_known::Rfc2822,
-                        )
-                        .ok()
-                        .map(|date| (date.unix_timestamp() - now as i64).max(1) as u64)
-                    })
-                })
-                .unwrap_or(60);
-            return Err(self.limit(wait)?);
+                .and_then(|v| v.to_str().ok());
+            return Err(self.limit(crate::backend::rate_limit::retry_after(header, now))?);
         }
         ensure!(
             !matches!(status, 401 | 403),
