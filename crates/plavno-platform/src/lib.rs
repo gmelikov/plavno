@@ -171,11 +171,10 @@ fn home(xdg: &str, windows: &str, unix: &str) -> io::Result<std::path::PathBuf> 
         .ok_or_else(|| io::Error::other("User data directory is not set"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn wait_readable_respects_timeout_and_readiness() {
         use std::{

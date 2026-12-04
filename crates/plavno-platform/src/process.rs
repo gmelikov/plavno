@@ -144,11 +144,10 @@ impl DerefMut for Process {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn reaped_process_does_not_re_signal_its_process_group() {
         let mut command = Command::new("true");
