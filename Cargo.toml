@@ -18,7 +18,7 @@ test-audio = ["objc2/catch-all"]
 anyhow = "1"
 plavno-platform = { version = "=0.1.1", path = "crates/plavno-platform" }
 aes = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 ctr = "0.9"
 crossterm = { version = "0.29", default-features = false, features = ["events"] }
 encoding_rs = "0.8"
