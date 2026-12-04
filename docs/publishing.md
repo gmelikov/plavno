@@ -107,20 +107,24 @@ preview archives alone cannot be published to the tap.
 
 ## Trusted Publishing
 
-Configure the publisher for `gmelikov/plavno` on crates.io with workflow filename
-`publish.yml`. Leave GitHub Environment empty unless the publishing job also names
-that same environment.
+In the crates.io settings for both `plavno` and `plavno-platform`, add a GitHub
+Trusted Publisher for repository `gmelikov/plavno` with workflow filename
+`publish.yml` and an empty GitHub Environment.
 
 The [publishing workflow](../.github/workflows/publish.yml) runs CI for all three packages on Linux, macOS and Windows,
-checks that the release commit is on `master`, verifies the package, and obtains
-a short-lived token through GitHub OIDC. The token is revoked when the job ends;
-no crates.io API token secret is needed in GitHub.
+checks the release commit against `master`, and obtains short-lived tokens through
+GitHub OIDC. It publishes the version of `plavno-platform` recorded in the checkout
+if it is missing from crates.io. It then verifies the registry platform package
+against the checkout before packaging and publishing `plavno`.
 
-To test packaging and authentication without uploading:
+To test packaging and authentication without uploading, run:
 
 ```sh
 gh workflow run publish.yml --ref master -f dry_run=true
 ```
+
+If the platform version is missing, the dry run verifies the platform package.
+The live run verifies the player package after the platform publish.
 
 ## New releases
 
@@ -147,14 +151,19 @@ To create a GitHub Release for an existing tag, without republishing the crate:
 gh workflow run release.yml --ref master -f ref=v0.2.0 -f publish=true
 ```
 
-Manual `publish.yml` runs default to dry run; actual publishing also requires
-selecting a matching version tag. Published crate versions are immutable.
+To publish crates for an existing release tag using the current workflow on
+`master`, run:
+
+```sh
+gh workflow run publish.yml --ref master -f ref=v0.4.5 -f dry_run=false
+```
+
+Manual runs default to dry run. The workflow pins CI and publishing to the same
+commit and requires the matching version tag for a live run.
 
 When `crates/plavno-platform` changes, increment its version and update the exact
-dependency versions and lockfiles for the player and Spotify helper. Publish the
-platform crate before publishing the player. The player workflow compares the
-platform source in the checkout to the crates.io package before verifying the
-player package.
+dependency versions and lockfiles for the player and Spotify helper. Published
+crate versions are immutable.
 
 Users install the release with `cargo install plavno --locked`. ALSA/D-Bus development
 packages are required during installation; see the [README](../README.md#quick-start).

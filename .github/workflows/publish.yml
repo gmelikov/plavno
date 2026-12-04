@@ -5,6 +5,9 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
+      ref:
+        description: Release tag to publish or ref to check in a dry run
+        type: string
       dry_run:
         description: Verify the package and Trusted Publishing without uploading
         type: boolean
@@ -21,12 +24,47 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.ref.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release ref
+        id: ref
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          tag="v$version"
+          git merge-base --is-ancestor "$sha" origin/master
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Release tag must match Cargo.toml: $tag" >&2
+            exit 1
+          fi
+          if [[ "$DRY_RUN" != true || "$GITHUB_REF_TYPE" == tag ]]; then
+            if [[ "$(git rev-parse --verify "refs/tags/$tag^{commit}")" != "$sha" ]]; then
+              echo "Publishing requires the commit tagged $tag" >&2
+              exit 1
+            fi
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   check:
+    needs: validate
     uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.validate.outputs.sha }}
 
   publish:
     name: crates.io
-    needs: check
+    needs: [validate, check]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -35,7 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          ref: ${{ needs.validate.outputs.sha }}
           persist-credentials: false
 
       - name: Install system dependencies
@@ -58,33 +96,49 @@ jobs:
           key: ${{ runner.os }}-cargo-plavno-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-plavno-
 
-      - name: Validate release ref
-        env:
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-        run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "plavno") | .version')
-          git merge-base --is-ancestor HEAD origin/master
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
-              echo "Release tag must match Cargo.toml: v$version" >&2
-              exit 1
-            fi
-          elif [[ "$DRY_RUN" != true ]]; then
-            echo "Publishing requires a version tag; branch runs support dry run only" >&2
-            exit 1
-          fi
-
-      - name: Verify package
+      - name: Find the platform crate in the registry
+        id: platform
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path crates/plavno-platform/Cargo.toml | jq -er '.packages[].version')
-          package="plavno-platform-$version"
-          archives=$(mktemp -d)
-          trap 'rm -rf "$archives"' EXIT
-          if ! curl --fail --silent --show-error --max-time 60 --output "$archives/registry.crate" \
-            "https://static.crates.io/crates/plavno-platform/$package.crate"; then
-            echo "Publish $package to crates.io before publishing plavno" >&2
+          index=$(curl --fail --silent --show-error --retry 3 --max-time 30 https://index.crates.io/pl/av/plavno-platform)
+          state=$(jq -ser --arg version "$version" '
+            map(select(.vers == $version)) |
+            if length == 0 then "missing" elif .[0].yanked then "yanked" else "present" end
+          ' <<< "$index")
+          if [[ "$state" == yanked ]]; then
+            echo "plavno-platform $version is yanked on crates.io" >&2
             exit 1
           fi
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "package=plavno-platform-$version" >> "$GITHUB_OUTPUT"
+
+      - name: Verify a new platform package in dry-run mode
+        if: steps.platform.outputs.state == 'missing' && github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: |
+          cargo publish --locked --dry-run --target-dir target/plavno --manifest-path crates/plavno-platform/Cargo.toml
+          echo "Player package verification requires the platform crate to be published in a live run." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Authenticate to publish the platform crate
+        if: steps.platform.outputs.state == 'missing' && (github.event_name == 'push' || !inputs.dry_run)
+        uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
+        id: platform_auth
+
+      - name: Publish the platform crate
+        if: steps.platform.outputs.state == 'missing' && (github.event_name == 'push' || !inputs.dry_run)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.platform_auth.outputs.token }}
+        run: cargo publish --locked --target-dir target/plavno --manifest-path crates/plavno-platform/Cargo.toml
+
+      - name: Verify the registry dependency and player package
+        if: steps.platform.outputs.state == 'present' || github.event_name == 'push' || !inputs.dry_run
+        env:
+          PLATFORM_PACKAGE: ${{ steps.platform.outputs.package }}
+        run: |
+          package="$PLATFORM_PACKAGE"
+          archives=$(mktemp -d)
+          trap 'rm -rf "$archives"' EXIT
+          curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 2 --max-time 30 \
+            --output "$archives/registry.crate" "https://static.crates.io/crates/plavno-platform/$package.crate"
           cargo package --locked --no-verify --target-dir target/plavno --manifest-path crates/plavno-platform/Cargo.toml
           mkdir "$archives/local" "$archives/registry"
           tar -xzf "target/plavno/package/$package.crate" -C "$archives/local"
