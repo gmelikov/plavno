@@ -1458,6 +1458,23 @@ impl Engine {
     pub fn media_track(&self) -> Option<&Track> {
         self.track().or(self.selected.as_ref())
     }
+    pub fn media_cover(&self) -> Option<crate::artwork::CoverSource> {
+        let track = self.media_track()?;
+        let url = track.cover_url.as_deref()?;
+        if let Some(file_url) = url.strip_prefix(crate::local_metadata::COVER_PREFIX) {
+            let source = if track.source.is_empty() {
+                self.source
+            } else {
+                &track.source
+            };
+            if source != "local" || file_url != track.id {
+                return None;
+            }
+            let path = url::Url::parse(file_url).ok()?.to_file_path().ok()?;
+            return Some(crate::artwork::CoverSource::Embedded(path));
+        }
+        crate::backend::remote_cover_url(url).map(crate::artwork::CoverSource::Remote)
+    }
     pub fn playback_status(&self) -> &'static str {
         if self.stopped
             || (self.current.is_none() && !self.preparing)
@@ -2660,6 +2677,62 @@ mod tests {
             &engine.current.as_ref().unwrap().buffer,
             &spotify_buffer
         ));
+        engine
+            .shutdown()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    }
+
+    #[test]
+    fn media_cover_only_reads_matching_embedded_files_for_local_tracks() {
+        let tagged = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tagged.flac")
+            .canonicalize()
+            .unwrap();
+        let other = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/silence.flac")
+            .canonicalize()
+            .unwrap();
+        let tagged_url: String = url::Url::from_file_path(&tagged).unwrap().into();
+        let other_url: String = url::Url::from_file_path(&other).unwrap().into();
+        let embedded_tagged = format!("{}{}", crate::local_metadata::COVER_PREFIX, tagged_url);
+        let embedded_other = format!("{}{}", crate::local_metadata::COVER_PREFIX, other_url);
+
+        let log = Arc::new(Mutex::new(ServiceLog::default()));
+        let (mut engine, _, _) = Engine::new(Box::new(TestBackend(log))).unwrap();
+        let mut remote = track(1);
+        remote.source = "vk".into();
+        remote.cover_url = Some(embedded_tagged.clone());
+        engine.selected = Some(remote);
+        assert_eq!(engine.media_cover(), None);
+
+        let mut remote_https = track(2);
+        remote_https.source = "vk".into();
+        remote_https.cover_url = Some("https://cdn.example/cover.jpg".into());
+        engine.selected = Some(remote_https);
+        assert_eq!(
+            engine.media_cover(),
+            Some(crate::artwork::CoverSource::Remote(
+                "https://cdn.example/cover.jpg".into()
+            ))
+        );
+
+        let mut local_mismatch = track(3);
+        local_mismatch.source = "local".into();
+        local_mismatch.id = tagged_url.clone();
+        local_mismatch.cover_url = Some(embedded_other);
+        engine.selected = Some(local_mismatch);
+        assert_eq!(engine.media_cover(), None);
+
+        let mut local = track(4);
+        local.source = "local".into();
+        local.id = tagged_url;
+        local.cover_url = Some(embedded_tagged);
+        engine.selected = Some(local);
+        assert_eq!(
+            engine.media_cover(),
+            Some(crate::artwork::CoverSource::Embedded(tagged))
+        );
         engine
             .shutdown()
             .recv_timeout(Duration::from_secs(5))

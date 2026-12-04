@@ -448,10 +448,11 @@ fn tracks(value: &Value, seen: &mut HashSet<String>) -> Result<Vec<Track>> {
             {
                 return None;
             }
-            let cover = entry["thumbnails"]
-                .as_array()
-                .and_then(|v| v.iter().rev().find_map(|v| v["url"].as_str()))
-                .map(str::to_owned);
+            let cover = entry["thumbnails"].as_array().and_then(|v| {
+                v.iter()
+                    .rev()
+                    .find_map(|v| v["url"].as_str().and_then(super::remote_cover_url))
+            });
             Some(Track {
                 source: String::new(),
                 id: id.into(),

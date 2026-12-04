@@ -659,7 +659,7 @@ fn parse_track(item: &Value) -> Option<Track> {
                             .or_else(|| item["thumb"][size].as_str())
                     })
             })
-            .map(str::to_owned),
+            .and_then(super::remote_cover_url),
         genre: None,
         batch: String::new(),
     })
@@ -2236,5 +2236,8 @@ mod tests {
         assert_eq!(track["artist"], "Artist");
         assert_eq!(track_id(&track).as_deref(), Some("-2_9"));
         assert!(page_data("chart instead of recommendations").is_err());
+        let mut injected = track;
+        injected["track_covers"] = json!(["embedded:file:///etc/passwd"]);
+        assert_eq!(parse_track(&injected).unwrap().cover_url, None);
     }
 }

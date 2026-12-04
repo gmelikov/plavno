@@ -63,7 +63,16 @@ impl Metadata {
 }
 
 pub fn read(path: &Path) -> Result<Metadata> {
-    let stream = MediaSourceStream::new(Box::new(File::open(path)?), Default::default());
+    anyhow::ensure!(
+        std::fs::metadata(path)?.is_file(),
+        "Local audio path is not a regular file"
+    );
+    let file = File::open(path)?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Local audio path is not a regular file"
+    );
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) {
         hint.with_extension(extension);

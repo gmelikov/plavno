@@ -3,6 +3,7 @@ use ratatui::{buffer::Buffer, layout::Rect, style::Color};
 use std::{
     collections::VecDeque,
     io::Cursor,
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         mpsc::{self, Receiver},
@@ -10,8 +11,14 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoverSource {
+    Remote(String),
+    Embedded(PathBuf),
+}
+
 type Cover = Arc<RgbImage>;
-type Reply = (String, Option<Cover>);
+type Reply = (CoverSource, Option<Cover>);
 
 const COVER_SIZE: u32 = 192;
 const MAX_IMAGE_SIZE: u32 = 2048;
@@ -19,7 +26,7 @@ const MAX_DECODE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
 struct Pending {
-    url: Option<String>,
+    source: Option<CoverSource>,
     closed: bool,
 }
 
@@ -30,11 +37,11 @@ struct Requests {
 }
 
 pub struct Artwork {
-    wanted: Option<String>,
-    submitted: Option<String>,
+    wanted: Option<CoverSource>,
+    submitted: Option<CoverSource>,
     requests: Arc<Requests>,
     replies: Receiver<Reply>,
-    cache: VecDeque<(String, Cover)>,
+    cache: VecDeque<(CoverSource, Cover)>,
     image: Option<Cover>,
     raster: Option<RgbImage>,
 }
@@ -52,18 +59,18 @@ impl Artwork {
                     .build()
                     .into();
                 loop {
-                    let url = {
+                    let source = {
                         let mut pending = worker_requests.pending.lock().unwrap();
-                        while pending.url.is_none() && !pending.closed {
+                        while pending.source.is_none() && !pending.closed {
                             pending = worker_requests.ready.wait(pending).unwrap();
                         }
                         if pending.closed {
                             break;
                         }
-                        pending.url.take().unwrap()
+                        pending.source.take().unwrap()
                     };
-                    let image = fetch(&http, &url).map(Arc::new);
-                    if sender.send((url, image)).is_err() {
+                    let image = fetch(&http, &source).map(Arc::new);
+                    if sender.send((source, image)).is_err() {
                         break;
                     }
                 }
@@ -79,16 +86,16 @@ impl Artwork {
         })
     }
 
-    pub fn update(&mut self, url: Option<&str>) -> bool {
+    pub fn update(&mut self, source: Option<&CoverSource>) -> bool {
         let mut changed = false;
-        if self.wanted.as_deref() != url {
-            self.wanted = url.map(str::to_owned);
+        if self.wanted.as_ref() != source {
+            self.wanted = source.cloned();
             self.submitted = None;
-            self.requests.pending.lock().unwrap().url = None;
+            self.requests.pending.lock().unwrap().source = None;
             self.image = self
                 .cache
                 .iter()
-                .find(|(key, _)| Some(key.as_str()) == url)
+                .find(|(key, _)| Some(key) == source)
                 .map(|(_, image)| image.clone());
             self.raster = None;
             changed = true;
@@ -100,7 +107,7 @@ impl Artwork {
                 while self.cache.len() > 3 {
                     self.cache.pop_front();
                 }
-                if self.wanted.as_deref() == Some(&key) {
+                if self.wanted.as_ref() == Some(&key) {
                     self.image = Some(image);
                     self.raster = None;
                     changed = true;
@@ -109,9 +116,9 @@ impl Artwork {
         }
         if self.image.is_none()
             && self.wanted != self.submitted
-            && let Some(url) = &self.wanted
+            && let Some(source) = &self.wanted
         {
-            self.requests.pending.lock().unwrap().url = Some(url.clone());
+            self.requests.pending.lock().unwrap().source = Some(source.clone());
             self.submitted = self.wanted.clone();
             self.requests.ready.notify_one();
         }
@@ -163,9 +170,9 @@ impl Artwork {
     }
 
     #[cfg(any(target_os = "macos", windows))]
-    pub fn image(&self, url: Option<&str>) -> Option<&Arc<RgbImage>> {
+    pub fn image(&self, source: Option<&CoverSource>) -> Option<&Arc<RgbImage>> {
         // The engine may have changed tracks before the artwork worker was polled.
-        (self.wanted.as_deref() == url)
+        (self.wanted.as_ref() == source)
             .then_some(self.image.as_ref())
             .flatten()
     }
@@ -175,31 +182,34 @@ impl Drop for Artwork {
     fn drop(&mut self) {
         let mut pending = self.requests.pending.lock().unwrap();
         pending.closed = true;
-        pending.url = None;
+        pending.source = None;
         self.requests.ready.notify_one();
     }
 }
 
-fn fetch(http: &ureq::Agent, url: &str) -> Option<RgbImage> {
-    if let Some(file_url) = url.strip_prefix(crate::local_metadata::COVER_PREFIX) {
-        let path = url::Url::parse(file_url).ok()?.to_file_path().ok()?;
-        let metadata = crate::local_metadata::read(&path).ok()?;
-        return decode(metadata.cover.as_deref()?);
+fn fetch(http: &ureq::Agent, source: &CoverSource) -> Option<RgbImage> {
+    match source {
+        CoverSource::Embedded(path) => {
+            let metadata = crate::local_metadata::read(path).ok()?;
+            decode(metadata.cover.as_deref()?)
+        }
+        CoverSource::Remote(url) => {
+            let url = url::Url::parse(url).ok()?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return None;
+            }
+            let bytes = http
+                .get(url.as_str())
+                .call()
+                .ok()?
+                .body_mut()
+                .with_config()
+                .limit(4 * 1024 * 1024)
+                .read_to_vec()
+                .ok()?;
+            decode(&bytes)
+        }
     }
-    let url = url::Url::parse(url).ok()?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
-    let bytes = http
-        .get(url.as_str())
-        .call()
-        .ok()?
-        .body_mut()
-        .with_config()
-        .limit(4 * 1024 * 1024)
-        .read_to_vec()
-        .ok()?;
-    decode(&bytes)
 }
 
 fn decode(bytes: &[u8]) -> Option<RgbImage> {
@@ -402,8 +412,8 @@ mod tests {
         let requests = Arc::new(Requests::default());
         let (_, replies) = mpsc::sync_channel(1);
         Artwork {
-            wanted: Some("cover".into()),
-            submitted: Some("cover".into()),
+            wanted: Some(CoverSource::Remote("cover".into())),
+            submitted: Some(CoverSource::Remote("cover".into())),
             requests,
             replies,
             cache: VecDeque::new(),
@@ -442,8 +452,16 @@ mod tests {
     #[cfg(any(target_os = "macos", windows))]
     fn now_playing_does_not_receive_the_previous_tracks_cover() {
         let artwork = artwork(RgbImage::new(2, 2));
-        assert!(artwork.image(Some("cover")).is_some());
-        assert!(artwork.image(Some("next-cover")).is_none());
+        assert!(
+            artwork
+                .image(Some(&CoverSource::Remote("cover".into())))
+                .is_some()
+        );
+        assert!(
+            artwork
+                .image(Some(&CoverSource::Remote("next-cover".into())))
+                .is_none()
+        );
         assert!(artwork.image(None).is_none());
     }
 
@@ -452,13 +470,15 @@ mod tests {
         let mut artwork = artwork(RgbImage::new(2, 2));
         let (sender, receiver) = mpsc::sync_channel(1);
         artwork.replies = receiver;
+        let old = CoverSource::Remote("old-cover".into());
+        let new = CoverSource::Remote("new-cover".into());
         sender
-            .send(("old-cover".into(), Some(Arc::new(RgbImage::new(3, 3)))))
+            .send((old.clone(), Some(Arc::new(RgbImage::new(3, 3)))))
             .unwrap();
-        artwork.update(Some("new-cover"));
+        artwork.update(Some(&new));
         assert!(artwork.image.is_none());
         assert!(artwork.raster.is_none());
-        artwork.update(Some("old-cover"));
+        artwork.update(Some(&old));
         assert_eq!(artwork.image.as_ref().unwrap().dimensions(), (3, 3));
         artwork.update(None);
         assert!(artwork.image.is_none());
@@ -486,15 +506,11 @@ mod tests {
         for extension in ["flac", "mp3", "m4a", "ogg"] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("tests/fixtures/tagged.{extension}"));
-            let url = format!(
-                "{}{}",
-                crate::local_metadata::COVER_PREFIX,
-                url::Url::from_file_path(path).unwrap()
-            );
+            let source = CoverSource::Embedded(path);
             let mut artwork = Artwork::new().unwrap();
             let start = Instant::now();
             while artwork.image.is_none() {
-                artwork.update(Some(&url));
+                artwork.update(Some(&source));
                 assert!(start.elapsed() < Duration::from_secs(3), "{extension}");
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -502,7 +518,7 @@ mod tests {
             assert_eq!(image.dimensions(), (192, 192), "{extension}");
             assert_eq!(image.get_pixel(0, 0).0, [20, 40, 60], "{extension}");
             artwork.update(None);
-            artwork.update(Some(&url));
+            artwork.update(Some(&source));
             assert!(Arc::ptr_eq(&image, artwork.image.as_ref().unwrap()));
             assert!(artwork.submitted.is_none());
         }
@@ -511,20 +527,39 @@ mod tests {
     #[test]
     fn invalid_local_cover_references_and_files_without_covers_do_not_produce_artwork() {
         let http = ureq::agent();
-        for url in [
-            "embedded:not a URL",
-            "embedded:file:///nonexistent/plavno.flac",
-        ] {
-            assert!(fetch(&http, url).is_none());
-        }
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/silence.flac");
-        let url = format!(
+        let tagged =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tagged.flac");
+        let embedded_tagged = format!(
             "{}{}",
             crate::local_metadata::COVER_PREFIX,
-            url::Url::from_file_path(path).unwrap()
+            url::Url::from_file_path(&tagged).unwrap()
         );
-        assert!(fetch(&http, &url).is_none());
+        for url in [
+            embedded_tagged.as_str(),
+            "file:///etc/passwd",
+            "embedded:not a URL",
+        ] {
+            assert!(fetch(&http, &CoverSource::Remote(url.into())).is_none());
+        }
+        assert!(
+            fetch(
+                &http,
+                &CoverSource::Embedded(PathBuf::from("/nonexistent/plavno.flac")),
+            )
+            .is_none()
+        );
+        assert!(
+            fetch(
+                &http,
+                &CoverSource::Embedded(PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+            )
+            .is_none()
+        );
+        #[cfg(unix)]
+        assert!(fetch(&http, &CoverSource::Embedded(PathBuf::from("/dev/zero"))).is_none());
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/silence.flac");
+        assert!(fetch(&http, &CoverSource::Embedded(path)).is_none());
     }
 
     #[test]
@@ -565,9 +600,10 @@ mod tests {
             stream.write_all(encoded.get_ref()).unwrap();
         });
         let mut artwork = Artwork::new().unwrap();
+        let source = CoverSource::Remote(url);
         let start = Instant::now();
         while artwork.image.is_none() {
-            artwork.update(Some(&url));
+            artwork.update(Some(&source));
             assert!(
                 start.elapsed() < Duration::from_secs(3),
                 "Cover loading timed out"
@@ -577,7 +613,7 @@ mod tests {
         serving.join().unwrap();
         let image = artwork.image.as_ref().unwrap().clone();
         artwork.update(None);
-        artwork.update(Some(&url));
+        artwork.update(Some(&source));
         assert!(Arc::ptr_eq(&image, artwork.image.as_ref().unwrap()));
         assert!(
             artwork.submitted.is_none(),

@@ -186,9 +186,11 @@ fn music_track(item: &Value) -> Option<Track> {
         .map(|s| s as f64);
     let cover_url = find(item, "thumbnails")
         .and_then(Value::as_array)
-        .and_then(|t| t.last())
-        .and_then(|t| t["url"].as_str())
-        .map(str::to_owned);
+        .and_then(|t| {
+            t.iter()
+                .rev()
+                .find_map(|t| t["url"].as_str().and_then(super::super::remote_cover_url))
+        });
     Some(Track {
         source: "ytmusic".into(),
         id: id.into(),

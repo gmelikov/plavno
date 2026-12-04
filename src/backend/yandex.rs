@@ -836,13 +836,14 @@ fn cover_url(track: &Value) -> Option<String> {
             .find_map(|album| nonempty(&album["coverUri"]))
     })?;
     let uri = uri.replace("%%", "400x400");
-    Some(
-        if uri.starts_with("https://") || uri.starts_with("http://") {
-            uri
-        } else {
-            format!("https://{}", uri.trim_start_matches("//"))
-        },
-    )
+    let url = if uri.starts_with("https://") || uri.starts_with("http://") {
+        uri
+    } else if uri.contains("://") || uri.starts_with(crate::local_metadata::COVER_PREFIX) {
+        return None;
+    } else {
+        format!("https://{}", uri.trim_start_matches("//"))
+    };
+    super::remote_cover_url(&url)
 }
 
 #[cfg(test)]
@@ -2097,6 +2098,8 @@ mod tests {
                 json!({"coverUri":"http://example.com/image.jpg"}),
                 Some("http://example.com/image.jpg"),
             ),
+            (json!({"coverUri":"embedded:file:///etc/passwd"}), None),
+            (json!({"coverUri":"file:///etc/passwd"}), None),
             (json!({"coverUri":"  ", "albums":[{}]}), None),
             (json!({}), None),
         ] {

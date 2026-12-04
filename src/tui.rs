@@ -205,17 +205,14 @@ pub fn run(
         if let Some(controls) = &media_controls {
             controls.poll();
         }
-        let artwork_changed = artwork.update(
-            if view.is_player()
-                || (cfg!(any(target_os = "macos", windows)) && media_controls.is_some())
-            {
-                engine
-                    .media_track()
-                    .and_then(|track| track.cover_url.as_deref())
-            } else {
-                None
-            },
-        );
+        let cover = if view.is_player()
+            || (cfg!(any(target_os = "macos", windows)) && media_controls.is_some())
+        {
+            engine.media_cover()
+        } else {
+            None
+        };
+        let artwork_changed = artwork.update(cover.as_ref());
         dirty |= artwork_changed;
         if artwork_changed {
             scene = None;
@@ -562,14 +559,7 @@ pub fn run(
             #[cfg(not(any(target_os = "macos", windows)))]
             media_controls.update(&engine);
             #[cfg(any(target_os = "macos", windows))]
-            media_controls.update(
-                &engine,
-                artwork.image(
-                    engine
-                        .media_track()
-                        .and_then(|track| track.cover_url.as_deref()),
-                ),
-            );
+            media_controls.update(&engine, artwork.image(engine.media_cover().as_ref()));
             last_media_controls = Instant::now();
         }
         if view.wants_frames(&engine, visual_enabled.then_some(&visual))

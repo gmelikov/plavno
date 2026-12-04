@@ -221,7 +221,8 @@ fn metadata(item: &Value) -> Option<Track> {
         duration: item["duration"].as_f64().map(|ms| ms / 1000.0),
         cover_url: item["artwork_url"]
             .as_str()
-            .map(|url| url.replace("-large.", "-t500x500.")),
+            .map(|url| url.replace("-large.", "-t500x500."))
+            .and_then(|url| super::remote_cover_url(&url)),
         genre: item["genre"]
             .as_str()
             .filter(|genre| !genre.trim().is_empty())
@@ -495,5 +496,16 @@ mod tests {
             track.cover_url.as_deref(),
             Some("https://cdn.example/cover-t500x500.jpg")
         );
+        for invalid in ["embedded:file:///etc/passwd", "file:///etc/passwd"] {
+            let track = metadata(&json!({
+                "id": 13,
+                "title": "Track",
+                "duration": 120000,
+                "user": {"username": "Artist"},
+                "artwork_url": invalid
+            }))
+            .unwrap();
+            assert_eq!(track.cover_url, None);
+        }
     }
 }

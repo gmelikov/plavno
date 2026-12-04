@@ -49,6 +49,13 @@ impl Track {
     }
 }
 
+pub(crate) fn remote_cover_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    let parsed = url::Url::parse(url).ok()?;
+    (matches!(parsed.scheme(), "https" | "http") && parsed.host_str().is_some())
+        .then(|| url.to_owned())
+}
+
 #[derive(Clone)]
 pub struct Service {
     pub key: &'static str,

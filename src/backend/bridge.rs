@@ -139,10 +139,16 @@ impl Backend for Bridge {
     }
     fn start(&mut self) -> Result<Vec<Track>> {
         self.worker = None;
-        serde_json::from_value(self.call("start", None, &[])?).context("Invalid wave tracks")
+        let mut tracks: Vec<Track> = serde_json::from_value(self.call("start", None, &[])?)
+            .context("Invalid wave tracks")?;
+        sanitize_covers(&mut tracks);
+        Ok(tracks)
     }
     fn more(&mut self, history: &[String]) -> Result<Vec<Track>> {
-        serde_json::from_value(self.call("more", None, history)?).context("Invalid wave tracks")
+        let mut tracks: Vec<Track> = serde_json::from_value(self.call("more", None, history)?)
+            .context("Invalid wave tracks")?;
+        sanitize_covers(&mut tracks);
+        Ok(tracks)
     }
     fn resolve(&mut self, track: &Track) -> Result<Input> {
         let value = self.call("resolve", Some(track), &[])?;
@@ -189,6 +195,12 @@ impl Backend for Bridge {
     }
 }
 
+fn sanitize_covers(tracks: &mut [Track]) {
+    for track in tracks {
+        track.cover_url = track.cover_url.as_deref().and_then(super::remote_cover_url);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +232,37 @@ mod tests {
         );
         assert_eq!(helper_program(name, None, None), PathBuf::from(name));
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn bridge_sanitizes_non_http_cover_urls() {
+        let mut tracks = vec![
+            Track {
+                source: String::new(),
+                id: "1".into(),
+                title: "One".into(),
+                artist: "Artist".into(),
+                duration: None,
+                cover_url: Some("embedded:file:///etc/passwd".into()),
+                genre: None,
+                batch: String::new(),
+            },
+            Track {
+                source: String::new(),
+                id: "2".into(),
+                title: "Two".into(),
+                artist: "Artist".into(),
+                duration: None,
+                cover_url: Some("https://cdn.example/cover.jpg".into()),
+                genre: None,
+                batch: String::new(),
+            },
+        ];
+        sanitize_covers(&mut tracks);
+        assert_eq!(tracks[0].cover_url, None);
+        assert_eq!(
+            tracks[1].cover_url.as_deref(),
+            Some("https://cdn.example/cover.jpg")
+        );
     }
 }

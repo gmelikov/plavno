@@ -97,7 +97,7 @@ impl Snapshot {
             property(&mut map, "mpris:trackid", track.path.clone());
             property(&mut map, "xesam:title", track.title.clone());
             if let Some(url) = &track.cover_url
-                && !url.starts_with(crate::local_metadata::COVER_PREFIX)
+                && crate::backend::remote_cover_url(url).is_some()
             {
                 property(&mut map, "mpris:artUrl", url.clone());
             }
