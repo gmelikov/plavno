@@ -239,7 +239,15 @@ fn run() -> Result<()> {
             selected = Some("yandex");
         }
         let (backends, services) = config::backends_with_overrides(directory, seed)?;
-        Box::new(backend::Multi::new(backends, services, selected)?)
+        let multi = backend::Multi::new(backends, services, selected)?;
+        if favorites.is_some() {
+            let key = backend::Backend::key(&multi);
+            let supported = backend::Backend::services(&multi).iter().any(|service| {
+                service.key == key && service.available && service.favorites_shuffle
+            });
+            anyhow::ensure!(supported, "Favorites are not supported for source '{key}'");
+        }
+        Box::new(multi)
     };
     anyhow::ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),

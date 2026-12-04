@@ -99,7 +99,7 @@ struct Prefetch {
 
 impl Prefetch {
     fn matches(&self, track: &Track) -> bool {
-        self.track.cache_key() == track.cache_key() && self.track.batch == track.batch
+        self.track.cache_key() == track.cache_key()
     }
 
     fn cancel(self) {
@@ -428,6 +428,8 @@ impl Engine {
     fn request(&mut self, request: Request) {
         if self.requests.send(request).is_err() {
             self.loading = false;
+            self.preparing = false;
+            self.batch_pending = false;
             self.like_pending = false;
             self.message = "The backend has stopped".into();
         }
@@ -710,11 +712,19 @@ impl Engine {
     }
 
     pub fn pause(&mut self) {
-        self.paused = !self.paused;
         if self.paused {
-            self.audio.sink.pause();
+            self.paused = false;
+            self.stopped = false;
+            if let Some(seeking) = &self.seeking
+                && !self.preparing
+            {
+                self.seek_to(seeking.position);
+            } else {
+                self.audio.sink.play();
+            }
         } else {
-            self.audio.sink.play();
+            self.paused = true;
+            self.audio.sink.pause();
         }
     }
 
@@ -1165,9 +1175,14 @@ impl Engine {
                     .warming
                     .get(&key)
                     .is_some_and(|pending| Arc::ptr_eq(pending, &cancel))
-                    && self.cache_keys().contains(&key)
                 {
                     self.warming.remove(&key);
+                    if !self.cache_keys().contains(&key) {
+                        if let Ok(buffer) = result {
+                            buffer.cancel();
+                        }
+                        return;
+                    }
                     let failure = match result {
                         Ok(buffer) => {
                             self.cache.insert(key, buffer);
@@ -1295,6 +1310,11 @@ impl Engine {
                 match result {
                     Ok(prepared) => {
                         let prepared = *prepared;
+                        if let Some(selected) = &self.selected
+                            && selected.cache_key() == track.cache_key()
+                        {
+                            track.batch = selected.batch.clone();
+                        }
                         if track.duration.is_none() {
                             track.duration = prepared.duration;
                         }
@@ -1426,12 +1446,14 @@ impl Engine {
                     .track
                     .duration
                     .is_some_and(|d| playing.seconds() + 5.0 < d);
+            let failed_track = incomplete.then(|| playing.track.clone());
             self.advance(if incomplete {
                 Feedback::Skipped
             } else {
                 Feedback::Finished
             });
-            if incomplete {
+            if let Some(track) = failed_track {
+                self.evict(&track);
                 self.message = read_error
                     .unwrap_or_else(|| "The stream ended before the track finished".into());
             }
@@ -2746,6 +2768,65 @@ mod tests {
             engine.media_cover(),
             Some(crate::artwork::CoverSource::Embedded(tagged))
         );
+        engine
+            .shutdown()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    }
+
+    #[test]
+    fn prefetch_reuses_in_flight_track_across_different_batch_ids() {
+        let log = Arc::new(Mutex::new(ServiceLog::default()));
+        let (mut engine, _, events) = Engine::new(Box::new(TestBackend(log.clone()))).unwrap();
+        engine.paused = true;
+        engine.start();
+        pump(&mut engine, &events, prefetch_ready);
+        assert_eq!(engine.track().unwrap().id, "1");
+        assert!(engine.prefetch.as_ref().is_some_and(|p| p.track.id == "2"));
+
+        let mut replay = track(2);
+        replay.batch.clear();
+        let entry = Entry::new(engine.source, &replay);
+        engine.play_history(&entry);
+        assert_eq!(engine.track().unwrap().id, "2");
+        assert!(engine.track().unwrap().batch.is_empty());
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .resolved
+                .iter()
+                .filter(|(id, _)| id == "2")
+                .count(),
+            1
+        );
+        engine
+            .shutdown()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    }
+
+    #[test]
+    fn mid_track_read_error_evicts_cached_buffer_before_advancing() {
+        let log = Arc::new(Mutex::new(ServiceLog::default()));
+        let (mut engine, _, events) = Engine::new(Box::new(TestBackend(log))).unwrap();
+        engine.paused = true;
+        engine.start();
+        pump(&mut engine, &events, prefetch_ready);
+        let first = engine.track().unwrap().clone();
+        assert!(engine.cache.contains_key(&first.cache_key()));
+
+        *engine
+            .current
+            .as_ref()
+            .unwrap()
+            .progress
+            .error
+            .lock()
+            .unwrap() = Some("Audio CDN returned HTTP 403".into());
+        engine.audio.sink.clear();
+        assert!(engine.tick().unwrap());
+        assert!(!engine.cache.contains_key(&first.cache_key()));
+        assert_eq!(engine.message, "Audio CDN returned HTTP 403");
         engine
             .shutdown()
             .recv_timeout(Duration::from_secs(5))
