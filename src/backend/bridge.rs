@@ -1,4 +1,7 @@
-use super::{Backend, Feedback, Input, Track, stream_cache::StreamCache};
+use super::{
+    Backend, Feedback, Input, RateLimited, Track, rate_limit::HttpCooldown,
+    stream_cache::StreamCache, web,
+};
 use anyhow::{Context, Result, ensure};
 use plavno_platform::process::Process;
 use serde_json::{Value, json};
@@ -92,6 +95,7 @@ pub struct Bridge {
     seed: Option<String>,
     worker: Option<Worker>,
     streams: StreamCache,
+    cooldown: Option<HttpCooldown>,
 }
 
 impl Bridge {
@@ -103,6 +107,7 @@ impl Bridge {
             seed: None,
             worker: None,
             streams: StreamCache::default(),
+            cooldown: None,
         }
     }
 
@@ -124,6 +129,14 @@ impl Bridge {
     }
 
     fn call(&mut self, method: &str, track: Option<&Track>, history: &[String]) -> Result<Value> {
+        self.cooldown
+            .get_or_insert_with(|| {
+                let mut cooldown = HttpCooldown::new(self.name);
+                let profile = web::profile(&self.profile).unwrap_or_default();
+                cooldown.bind(&self.profile, profile["token"].as_str().unwrap_or_default());
+                cooldown
+            })
+            .guard()?;
         if self.worker.is_none() {
             let (program, args) = self.command();
             let worker = Worker::spawn(Command::new(program).args(args)).map_err(|error| {
@@ -137,18 +150,25 @@ impl Bridge {
         let request = json!({"source":self.key,"profile":self.profile,"seed":self.seed,"method":method,"track":track,"history":history});
         let result = (|| {
             let worker = self.worker.as_mut().unwrap();
+            let cooldown = self.cooldown.as_ref().unwrap();
             serde_json::to_writer(&mut worker.stdin, &request)?;
             worker.stdin.write_all(b"\n")?;
             worker.stdin.flush()?;
             let line = worker.read_line(Duration::from_secs(65))?;
             let response: Value =
                 serde_json::from_str(&line).context("Invalid adapter response")?;
+            if response["http_status"].as_u64() == Some(429) {
+                return Err(cooldown.record(None).into());
+            }
             if let Some(error) = response["error"].as_str() {
                 anyhow::bail!("{error}");
             }
             Ok(response["result"].clone())
         })();
-        if result.is_err() {
+        if result
+            .as_ref()
+            .is_err_and(|error: &anyhow::Error| !error.is::<RateLimited>())
+        {
             self.worker = None;
         }
         result

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use librespot_core::{
     Session, SpotifyId, SpotifyUri, authentication::Credentials, cache::Cache,
-    config::SessionConfig,
+    config::SessionConfig, http_client::HttpClientError,
 };
 use librespot_metadata::audio::{AudioItem, UniqueFields, file::AudioFileFormat};
 use librespot_protocol::storage_resolve::StorageResolveResponse;
@@ -18,6 +18,18 @@ use std::{
 struct Spotify {
     session: Session,
     seed: String,
+}
+
+fn is_rate_limit(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let http = cause.downcast_ref::<HttpClientError>().or_else(|| {
+            cause
+                .downcast_ref::<librespot_core::Error>()?
+                .error
+                .downcast_ref()
+        });
+        matches!(http, Some(HttpClientError::StatusCode(status)) if status.as_u16() == 429)
+    })
 }
 
 fn private(path: &Path) -> Result<()> {
@@ -104,9 +116,15 @@ impl Spotify {
             .filter(|uri| seen.insert(uri.clone()))
             .take(20)
         {
-            let Ok(item) = AudioItem::get_file(&self.session, SpotifyUri::from_uri(&uri)?).await
-            else {
-                continue;
+            let item = match AudioItem::get_file(&self.session, SpotifyUri::from_uri(&uri)?).await {
+                Ok(item) => item,
+                Err(error) => {
+                    let error = anyhow::Error::from(error);
+                    if is_rate_limit(&error) {
+                        return Err(error);
+                    }
+                    continue;
+                }
             };
             if item.availability.is_err() {
                 continue;
@@ -268,6 +286,7 @@ fn main() {
         })();
         let response = match response {
             Ok(result) => json!({"result":result}),
+            Err(error) if is_rate_limit(&error) => json!({"http_status": 429}),
             // SDK errors can contain credentials and signed CDN URLs.
             Err(_) => {
                 json!({"error":"Spotify request failed; check Premium, credentials with streaming scope, seed URI and network access"})
@@ -285,6 +304,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spotify_http_rate_limit_is_detected_without_using_error_text() {
+        let response = |status: u16| {
+            let inner = HttpClientError::StatusCode(status.try_into().unwrap());
+            anyhow::Error::from(librespot_core::Error::from(inner)).context("request failed")
+        };
+        assert!(is_rate_limit(&response(429)));
+        assert!(!is_rate_limit(&response(403)));
+    }
     #[test]
     fn session_seed_overrides_the_profile_and_auth_profiles_do_not_need_a_seed() {
         let saved = "spotify:track:0000000000000000000001";
