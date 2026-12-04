@@ -3,6 +3,7 @@ mod local;
 mod multi;
 pub(crate) mod rate_limit;
 mod soundcloud;
+mod stream_cache;
 mod vk;
 pub(crate) mod web;
 mod yandex;
@@ -221,6 +222,7 @@ pub trait Backend: Send {
     }
     fn more(&mut self, history: &[String]) -> Result<Vec<Track>>;
     fn resolve(&mut self, track: &Track) -> Result<Input>;
+    fn invalidate_stream(&mut self, _track: &Track) {}
     fn feedback(&mut self, track: &Track, kind: Feedback, seconds: f64) -> Result<()>;
     fn supports_favorites(&self) -> bool {
         false

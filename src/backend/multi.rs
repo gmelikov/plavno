@@ -345,6 +345,12 @@ impl Backend for Multi {
         let key = self.source(track).to_owned();
         self.slot(&key)?.backend.resolve(track)
     }
+    fn invalidate_stream(&mut self, track: &Track) {
+        let key = self.source(track).to_owned();
+        if let Ok(slot) = self.slot(&key) {
+            slot.backend.invalidate_stream(track);
+        }
+    }
     fn feedback(&mut self, track: &Track, kind: Feedback, seconds: f64) -> Result<()> {
         let key = self.source(track).to_owned();
         self.slot(&key)?.backend.feedback(track, kind, seconds)

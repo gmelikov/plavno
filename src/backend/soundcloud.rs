@@ -1,3 +1,4 @@
+use super::stream_cache::StreamCache;
 use super::{
     Backend, Feedback, Input, RateLimited, Track, rate_limit::HttpCooldown, web, yandex::http_agent,
 };
@@ -10,6 +11,7 @@ pub struct SoundCloud {
     config: Option<Value>,
     http: ureq::Agent,
     cooldown: HttpCooldown,
+    streams: StreamCache,
     api: String,
     site: String,
     client: String,
@@ -27,6 +29,7 @@ impl SoundCloud {
             config: None,
             http: http_agent(false),
             cooldown: HttpCooldown::new("SoundCloud"),
+            streams: StreamCache::default(),
             api: "https://api-v2.soundcloud.com/".into(),
             site: "https://soundcloud.com/".into(),
             client: String::new(),
@@ -311,6 +314,25 @@ impl Backend for SoundCloud {
         self.wave(history)
     }
     fn resolve(&mut self, track: &Track) -> Result<Input> {
+        if let Some(input) = self.streams.get(&track.id) {
+            return Ok(input);
+        }
+        let input = self.resolve_uncached(track)?;
+        self.streams.insert(&track.id, &input);
+        Ok(input)
+    }
+
+    fn invalidate_stream(&mut self, track: &Track) {
+        self.streams.remove(&track.id);
+    }
+
+    fn feedback(&mut self, _: &Track, _: Feedback, _: f64) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl SoundCloud {
+    fn resolve_uncached(&mut self, track: &Track) -> Result<Input> {
         ensure!(
             track.id.bytes().all(|c| c.is_ascii_digit()) && !track.id.is_empty(),
             "Invalid SoundCloud track ID"
@@ -420,9 +442,6 @@ impl Backend for SoundCloud {
             return web::transcode(url.into(), quality);
         }
         anyhow::bail!("No playable full SoundCloud audio stream")
-    }
-    fn feedback(&mut self, _: &Track, _: Feedback, _: f64) -> Result<()> {
-        Ok(())
     }
 }
 
@@ -545,6 +564,10 @@ mod tests {
             }
             _ => panic!("Highest supported stream did not use the native HTTP buffer"),
         }
+        assert!(matches!(
+            backend.resolve(&tracks[0]).unwrap(),
+            Input::Http { .. }
+        ));
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 4);
         assert!(requests[0].contains("stations%2Ftrack"));

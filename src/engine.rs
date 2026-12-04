@@ -54,6 +54,7 @@ enum Request {
     More(u64, Vec<String>),
     Resolve(u64, u64, Track, Arc<AtomicBool>),
     Warm(u64, Track, Arc<AtomicBool>),
+    InvalidateStream(Track),
     Feedback(u64, Track, Feedback, f64),
     FavoriteState(u64, Track),
     ToggleFavorite(u64, Track),
@@ -310,6 +311,10 @@ impl Engine {
                         Request::Stop(done) => {
                             let _ = done.send(());
                             break;
+                        }
+                        Request::InvalidateStream(track) => {
+                            backend.invalidate_stream(&track);
+                            continue;
                         }
                         Request::Warm(epoch, track, cancel) => {
                             if cancel.load(Ordering::Relaxed) {
@@ -1132,6 +1137,12 @@ impl Engine {
         }
     }
 
+    fn invalidate_failed_stream(&mut self, track: &Track, error: &anyhow::Error) {
+        if !error.is::<crate::backend::RateLimited>() {
+            self.request(Request::InvalidateStream(track.clone()));
+        }
+    }
+
     fn more(&mut self) {
         if !self.batch_pending {
             self.batch_pending = true;
@@ -1188,7 +1199,10 @@ impl Engine {
                             self.cache.insert(key, buffer);
                             None
                         }
-                        Err(error) => Some(error),
+                        Err(error) => {
+                            self.invalidate_failed_stream(&track, &error);
+                            Some(error)
+                        }
                     };
                     let pending = if self.preparing
                         && self.seeking.is_none()
@@ -1294,8 +1308,9 @@ impl Engine {
                 if epoch == self.epoch
                     && self.prefetch.as_ref().is_some_and(|p| p.serial == serial) =>
             {
-                if result.is_err() {
+                if let Err(error) = &result {
                     self.evict(&track);
+                    self.invalidate_failed_stream(&track, error);
                 }
                 self.prefetch.as_mut().unwrap().result = Some(result);
             }
@@ -1364,6 +1379,7 @@ impl Engine {
                     Err(error) => {
                         if self.seeking.is_none() {
                             self.evict(&track);
+                            self.invalidate_failed_stream(&track, &error);
                         }
                         self.message = format!("{error} · n for next, {}", self.retry_hint());
                     }
@@ -1447,6 +1463,9 @@ impl Engine {
                     .duration
                     .is_some_and(|d| playing.seconds() + 5.0 < d);
             let failed_track = incomplete.then(|| playing.track.clone());
+            if let Some(track) = &failed_track {
+                self.request(Request::InvalidateStream(track.clone()));
+            }
             self.advance(if incomplete {
                 Feedback::Skipped
             } else {

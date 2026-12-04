@@ -1,4 +1,4 @@
-use super::{Backend, Feedback, Input, Track};
+use super::{Backend, Feedback, Input, Track, stream_cache::StreamCache};
 use anyhow::{Context, Result, ensure};
 use plavno_platform::process::Process;
 use serde_json::{Value, json};
@@ -91,6 +91,7 @@ pub struct Bridge {
     profile: PathBuf,
     seed: Option<String>,
     worker: Option<Worker>,
+    streams: StreamCache,
 }
 
 impl Bridge {
@@ -101,6 +102,7 @@ impl Bridge {
             profile,
             seed: None,
             worker: None,
+            streams: StreamCache::default(),
         }
     }
 
@@ -177,6 +179,9 @@ impl Backend for Bridge {
         Ok(tracks)
     }
     fn resolve(&mut self, track: &Track) -> Result<Input> {
+        if let Some(input) = self.streams.get(&track.id) {
+            return Ok(input);
+        }
         let value = self.call("resolve", Some(track), &[])?;
         let url = value["url"]
             .as_str()
@@ -203,7 +208,7 @@ impl Backend for Bridge {
             Some("mp3") => "mp3",
             _ => "ogg",
         };
-        Ok(Input::Stream {
+        let input = Input::Stream {
             url,
             key: Some(key),
             iv: [
@@ -213,7 +218,13 @@ impl Backend for Bridge {
             skip: value["skip"].as_u64().unwrap_or(0),
             hint,
             quality: value["quality"].as_str().unwrap_or("Spotify audio").into(),
-        })
+        };
+        self.streams.insert(&track.id, &input);
+        Ok(input)
+    }
+
+    fn invalidate_stream(&mut self, track: &Track) {
+        self.streams.remove(&track.id);
     }
 
     fn feedback(&mut self, _: &Track, _: Feedback, _: f64) -> Result<()> {

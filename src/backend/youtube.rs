@@ -1,6 +1,7 @@
 mod likes;
 mod mood;
 
+use super::stream_cache::StreamCache;
 use super::{Backend, Feedback, Input, RateLimited, Track, WaveStyle, web};
 use anyhow::{Context, Result, ensure};
 use plavno_platform::process::Process;
@@ -26,6 +27,7 @@ pub struct YouTube {
     api: ureq::Agent,
     style: WaveStyle,
     mood_catalog: Option<mood::Catalog>,
+    streams: StreamCache,
     #[cfg(test)]
     api_base: Option<String>,
 }
@@ -106,6 +108,7 @@ impl YouTube {
             enable_node: true,
             style: WaveStyle::default(),
             mood_catalog: None,
+            streams: StreamCache::default(),
             api: ureq::Agent::config_builder()
                 .http_status_as_error(false)
                 .max_redirects(0)
@@ -582,6 +585,9 @@ impl Backend for YouTube {
     }
     fn resolve(&mut self, track: &Track) -> Result<Input> {
         ensure!(valid_id(&track.id), "Invalid YouTube video ID");
+        if let Some(input) = self.streams.get(&track.id) {
+            return Ok(input);
+        }
         let mut command = self.command()?;
         command.args([
             "--no-playlist",
@@ -606,7 +612,12 @@ impl Backend for YouTube {
                 std::thread::sleep(wait);
             }
         }
+        self.streams.insert(&track.id, &input);
         Ok(input)
+    }
+
+    fn invalidate_stream(&mut self, track: &Track) {
+        self.streams.remove(&track.id);
     }
 
     fn feedback(&mut self, _: &Track, _: Feedback, _: f64) -> Result<()> {
@@ -699,6 +710,10 @@ mod tests {
         };
         assert_eq!(request["headers"], json!([["User-Agent", "fixture"]]));
         assert_eq!(request["direct"], true);
+        assert!(matches!(
+            youtube.resolve(&tracks[0]).unwrap(),
+            Input::Pipe { .. }
+        ));
         assert_eq!(
             youtube.more(&[tracks[0].id.clone()]).unwrap()[0].id,
             "abcdefghijk"

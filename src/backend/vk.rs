@@ -1,3 +1,4 @@
+use super::stream_cache::signed_url_ttl;
 use super::{
     Backend, Feedback, Input, PlaybackMode, Track, WaveStyle, rate_limit::HttpCooldown, web,
     yandex::http_agent,
@@ -21,7 +22,7 @@ pub struct Vk {
     site: String,
     mobile: String,
     user: i64,
-    hashes: HashMap<String, String>,
+    hashes: HashMap<String, (String, Instant)>,
     streams: HashMap<String, (Value, Instant)>,
     reloaded: Option<Instant>,
     user_agent: String,
@@ -504,8 +505,7 @@ impl Vk {
                 if let Some(track) = parse_track(item)
                     && ids.contains(&track.id)
                 {
-                    self.streams
-                        .insert(track.id.clone(), (item.clone(), Instant::now()));
+                    self.remember_stream(track.id.clone(), item);
                     tracks.insert(track.id.clone(), track);
                 }
             }
@@ -539,7 +539,27 @@ impl Vk {
     fn trim_streams(&mut self) {
         self.streams
             .retain(|_, (_, created)| created.elapsed() < Duration::from_secs(60));
-        self.hashes.retain(|id, _| self.streams.contains_key(id));
+        self.hashes
+            .retain(|_, (_, created)| created.elapsed() < Duration::from_secs(600));
+    }
+
+    fn remember_stream(&mut self, id: String, item: &Value) {
+        self.streams.insert(id, (item.clone(), Instant::now()));
+        trim_oldest(&mut self.streams);
+    }
+
+    fn remember_hash(&mut self, id: String, hash: String) {
+        self.hashes.insert(id, (hash, Instant::now()));
+        trim_oldest(&mut self.hashes);
+    }
+
+    fn cached_stream(&self, id: &str) -> Option<&Value> {
+        let (item, created) = self.streams.get(id)?;
+        (created.elapsed() < Duration::from_secs(60)
+            && item["url"]
+                .as_str()
+                .is_some_and(|url| !signed_url_ttl(url).is_zero()))
+        .then_some(item)
     }
 
     fn favorite_audio(&mut self, track: &Track) -> Result<Value> {
@@ -593,16 +613,14 @@ impl Vk {
                     item["url"] = Value::String(decode_url(link, self.user)?);
                 }
                 let key = track_id(&item).context("Invalid VK track ID")?;
-                self.streams.insert(key, (item.clone(), Instant::now()));
+                self.remember_stream(key, &item);
                 tracks.push(item);
             }
         }
         Ok(tracks)
     }
     fn web_track(&mut self, id: &str) -> Result<Value> {
-        if let Some((item, created)) = self.streams.get(id)
-            && created.elapsed() < Duration::from_secs(60)
-        {
+        if let Some(item) = self.cached_stream(id) {
             return Ok(item.clone());
         }
         if !self.hashes.contains_key(id) {
@@ -622,7 +640,7 @@ impl Vk {
                 let data: Value = serde_json::from_str(&html_escape::decode_html_entities(encoded))
                     .map_err(|_| anyhow::anyhow!("Invalid VK audio page metadata"))?;
                 if let Some((key, hash)) = audio_hash(&data) {
-                    self.hashes.insert(key, hash);
+                    self.remember_hash(key, hash);
                 }
             }
         }
@@ -630,11 +648,23 @@ impl Vk {
             .hashes
             .get(id)
             .context("VK did not expose this track; its web API may have changed")?
+            .0
             .clone();
         self.reload(&[hash])?
             .into_iter()
             .find(|item| track_id(item).as_deref() == Some(id))
             .context("VK did not return the requested track")
+    }
+}
+
+fn trim_oldest<T>(items: &mut HashMap<String, (T, Instant)>) {
+    if items.len() > 256
+        && let Some(key) = items
+            .iter()
+            .min_by_key(|(_, (_, created))| *created)
+            .map(|(key, _)| key.clone())
+    {
+        items.remove(&key);
     }
 }
 
@@ -1097,7 +1127,7 @@ impl Backend for Vk {
             }
             for item in &items {
                 if let Some(id) = track_id(item) {
-                    self.streams.insert(id, (item.clone(), Instant::now()));
+                    self.remember_stream(id, item);
                 }
             }
             items
@@ -1108,7 +1138,7 @@ impl Backend for Vk {
                 .recommendation_ids(&history)?
                 .into_iter()
                 .map(|(id, hash)| {
-                    self.hashes.insert(id, hash.clone());
+                    self.remember_hash(id, hash.clone());
                     hash
                 })
                 .collect();
@@ -1134,12 +1164,11 @@ impl Backend for Vk {
     }
     fn resolve(&mut self, track: &Track) -> Result<Input> {
         self.init()?;
+        self.trim_streams();
         let (owner, id) = track.id.split_once('_').context("Invalid VK track ID")?;
         owner.parse::<i64>().context("Invalid VK owner ID")?;
         id.parse::<u64>().context("Invalid VK audio ID")?;
-        let item = if let Some((item, created)) = self.streams.get(&track.id)
-            && created.elapsed() < Duration::from_secs(60)
-        {
+        let item = if let Some(item) = self.cached_stream(&track.id) {
             item.clone()
         } else if self.style == WaveStyle::Balanced
             && !self.mix_active
@@ -1149,11 +1178,14 @@ impl Backend for Vk {
         {
             self.web_track(&track.id)?
         } else {
-            self.api("audio.getById", vec![("audios", track.id.clone())])?
+            let item = self
+                .api("audio.getById", vec![("audios", track.id.clone())])?
                 .as_array()
                 .and_then(|items| items.first())
                 .cloned()
-                .context("VK did not return this track")?
+                .context("VK did not return this track")?;
+            self.remember_stream(track.id.clone(), &item);
+            item
         };
         let link = item["url"]
             .as_str()
@@ -1172,6 +1204,10 @@ impl Backend for Vk {
             hint: "mp3",
             quality: "VK Music · MP3".into(),
         })
+    }
+
+    fn invalidate_stream(&mut self, track: &Track) {
+        self.streams.remove(&track.id);
     }
     fn feedback(&mut self, _: &Track, _: Feedback, _: f64) -> Result<()> {
         Ok(())
@@ -1355,6 +1391,10 @@ mod tests {
         assert_eq!(tracks[0].id, "-2_11");
         assert!(backend.mix_options_id > first_id);
         backend.streams.get_mut("-2_11").unwrap().1 = Instant::now() - Duration::from_secs(61);
+        assert!(matches!(
+            backend.resolve(&tracks[0]).unwrap(),
+            Input::Http { .. }
+        ));
         assert!(matches!(
             backend.resolve(&tracks[0]).unwrap(),
             Input::Http { .. }
