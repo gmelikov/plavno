@@ -231,36 +231,33 @@ fn fetch(http: &ureq::Agent, source: &CoverSource) -> Option<RgbImage> {
 }
 
 fn decode(bytes: &[u8]) -> Option<RgbImage> {
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    if reader.format() == Some(ImageFormat::Png) {
-        let mut decoder = png::Decoder::new_with_limits(
-            Cursor::new(bytes),
-            png::Limits {
-                bytes: MAX_DECODE_BYTES,
-            },
-        );
-        decoder.set_ignore_text_chunk(true);
-        decoder.set_ignore_iccp_chunk(true);
-        decoder.set_transformations(png::Transformations::normalize_to_color8());
-        let info = decoder.read_header_info().ok()?;
-        let longest = info.width.max(info.height);
-        if longest > MAX_IMAGE_SIZE {
-            return None;
-        }
-        if longest > COVER_SIZE {
-            return png_thumbnail(decoder.read_info().ok()?);
-        }
-    }
-    let scaled = match reader.format() {
-        Some(ImageFormat::Jpeg) => jpeg_thumbnail(bytes),
-        Some(ImageFormat::WebP) => webp_thumbnail(bytes),
+    match image::guess_format(bytes).ok()? {
+        ImageFormat::Jpeg => jpeg_thumbnail(bytes),
+        ImageFormat::WebP => webp_thumbnail(bytes),
+        ImageFormat::Png => decode_png(bytes),
         _ => None,
-    };
-    if scaled.is_some() {
-        return scaled;
     }
+}
+
+fn decode_png(bytes: &[u8]) -> Option<RgbImage> {
+    let mut decoder = png::Decoder::new_with_limits(
+        Cursor::new(bytes),
+        png::Limits {
+            bytes: MAX_DECODE_BYTES,
+        },
+    );
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let info = decoder.read_header_info().ok()?;
+    let longest = info.width.max(info.height);
+    if longest > MAX_IMAGE_SIZE {
+        return None;
+    }
+    if longest > COVER_SIZE {
+        return png_thumbnail(decoder.read_info().ok()?);
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_SIZE);
     limits.max_image_height = Some(MAX_IMAGE_SIZE);
@@ -288,16 +285,20 @@ fn jpeg_thumbnail(bytes: &[u8]) -> Option<RgbImage> {
     decoder.set_max_decoding_buffer_size(MAX_DECODE_BYTES);
     decoder.read_info().ok()?;
     let info = decoder.info()?;
-    if !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8) {
+    if info.pixel_format == PixelFormat::L16 {
         return None;
     }
     let (width, height) = (u32::from(info.width), u32::from(info.height));
-    if !(COVER_SIZE + 1..=MAX_IMAGE_SIZE).contains(&width.max(height)) {
+    if !valid_dimensions(width, height) {
         return None;
     }
-    let (width, height) = thumbnail_size(width, height);
-    let (scaled_width, scaled_height) = decoder.scale(width as u16, height as u16).ok()?;
-    let (scaled_width, scaled_height) = (u32::from(scaled_width), u32::from(scaled_height));
+    let size = thumbnail_size(width, height);
+    let (scaled_width, scaled_height) = if width.max(height) > COVER_SIZE {
+        let (width, height) = decoder.scale(size.0 as u16, size.1 as u16).ok()?;
+        (u32::from(width), u32::from(height))
+    } else {
+        (width, height)
+    };
     let pixels = decoder.decode().ok()?;
     let image = match info.pixel_format {
         PixelFormat::RGB24 => RgbImage::from_raw(scaled_width, scaled_height, pixels)?,
@@ -305,12 +306,26 @@ fn jpeg_thumbnail(bytes: &[u8]) -> Option<RgbImage> {
             let image = image::GrayImage::from_raw(scaled_width, scaled_height, pixels)?;
             image::DynamicImage::ImageLuma8(image).into_rgb8()
         }
-        _ => return None,
+        PixelFormat::CMYK32 => {
+            let (pixels, []) = pixels.as_chunks::<4>() else {
+                return None;
+            };
+            let rgb = pixels
+                .iter()
+                .flat_map(|pixel| {
+                    let black = u16::from(255 - pixel[3]);
+                    [pixel[0], pixel[1], pixel[2]]
+                        .map(|ink| ((u16::from(255 - ink) * black + 127) / 255) as u8)
+                })
+                .collect();
+            RgbImage::from_raw(scaled_width, scaled_height, rgb)?
+        }
+        PixelFormat::L16 => return None,
     };
-    if (scaled_width, scaled_height) == (width, height) {
+    if image.dimensions() == size {
         return Some(image);
     }
-    Some(image::imageops::thumbnail(&image, width, height))
+    Some(image::imageops::thumbnail(&image, size.0, size.1))
 }
 
 fn webp_thumbnail(bytes: &[u8]) -> Option<RgbImage> {
@@ -321,22 +336,25 @@ fn webp_thumbnail(bytes: &[u8]) -> Option<RgbImage> {
 
     let mut config = WebPDecoderConfig::new().ok()?;
     // The input slice and the initialized feature structure are valid for this call.
-    if unsafe { WebPGetFeatures(bytes.as_ptr(), bytes.len(), &mut config.input) } != VP8_STATUS_OK
-        || config.input.has_animation != 0
-    {
+    if unsafe { WebPGetFeatures(bytes.as_ptr(), bytes.len(), &mut config.input) } != VP8_STATUS_OK {
         return None;
     }
     let (width, height) = (
         u32::try_from(config.input.width).ok()?,
         u32::try_from(config.input.height).ok()?,
     );
-    if !(COVER_SIZE + 1..=MAX_IMAGE_SIZE).contains(&width.max(height)) {
+    if !valid_dimensions(width, height) {
         return None;
     }
-    let (width, height) = thumbnail_size(width, height);
+    let size = thumbnail_size(width, height);
+    if config.input.has_animation != 0 {
+        return animated_webp_thumbnail(bytes, (width, height), size);
+    }
+    let scale = width.max(height) > COVER_SIZE;
+    let (width, height) = if scale { size } else { (width, height) };
     let stride = width as usize * 3;
     let mut pixels = vec![0; stride * height as usize];
-    config.options.use_scaling = 1;
+    config.options.use_scaling = i32::from(scale);
     config.options.scaled_width = width as i32;
     config.options.scaled_height = height as i32;
     config.output.colorspace = MODE_RGB;
@@ -355,7 +373,63 @@ fn webp_thumbnail(bytes: &[u8]) -> Option<RgbImage> {
     if status != VP8_STATUS_OK {
         return None;
     }
-    RgbImage::from_raw(width, height, pixels)
+    let image = RgbImage::from_raw(width, height, pixels)?;
+    if image.dimensions() == size {
+        return Some(image);
+    }
+    Some(image::imageops::thumbnail(&image, size.0, size.1))
+}
+
+fn animated_webp_thumbnail(bytes: &[u8], canvas: (u32, u32), size: (u32, u32)) -> Option<RgbImage> {
+    use libwebp_sys::{
+        WebPAnimDecoder, WebPAnimDecoderDelete, WebPAnimDecoderGetInfo, WebPAnimDecoderGetNext,
+        WebPAnimDecoderNew, WebPAnimInfo, WebPData,
+    };
+    use std::{
+        ptr::{self, NonNull},
+        slice,
+    };
+
+    struct Animation(NonNull<WebPAnimDecoder>);
+    impl Drop for Animation {
+        fn drop(&mut self) {
+            // The decoder keeps its canvas and input references until it is deleted.
+            unsafe { WebPAnimDecoderDelete(self.0.as_ptr()) };
+        }
+    }
+
+    let data = WebPData {
+        bytes: bytes.as_ptr(),
+        size: bytes.len(),
+    };
+    // The input bytes outlive the decoder and null options select RGBA output.
+    let decoder = Animation(NonNull::new(unsafe {
+        WebPAnimDecoderNew(&data, ptr::null())
+    })?);
+    let mut info = std::mem::MaybeUninit::<WebPAnimInfo>::uninit();
+    if unsafe { WebPAnimDecoderGetInfo(decoder.0.as_ptr(), info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    if (info.canvas_width, info.canvas_height) != canvas {
+        return None;
+    }
+    let mut frame = ptr::null_mut();
+    let mut timestamp = 0;
+    if unsafe { WebPAnimDecoderGetNext(decoder.0.as_ptr(), &mut frame, &mut timestamp) } == 0
+        || frame.is_null()
+    {
+        return None;
+    }
+    // The frame is borrowed from the decoder. Only the thumbnail owns Rust storage.
+    let rgba = unsafe { slice::from_raw_parts(frame, canvas.0 as usize * canvas.1 as usize * 4) };
+    let image = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(canvas.0, canvas.1, rgba)?;
+    let image = image::imageops::thumbnail(&image, size.0, size.1);
+    Some(image::DynamicImage::ImageRgba8(image).into_rgb8())
+}
+
+fn valid_dimensions(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && width.max(height) <= MAX_IMAGE_SIZE
 }
 
 fn png_thumbnail(mut reader: png::Reader<Cursor<&[u8]>>) -> Option<RgbImage> {

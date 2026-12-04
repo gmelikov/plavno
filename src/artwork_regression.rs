@@ -101,6 +101,52 @@ fn large_jpeg_and_webp_covers_scale_into_small_output_buffers() {
 }
 
 #[test]
+fn small_rgb_jpeg_and_transparent_webp_use_the_native_decoders() {
+    let rgb = image::DynamicImage::ImageRgb8(RgbImage::from_pixel(16, 8, Rgb([20, 40, 60])));
+    let rgba = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        16,
+        8,
+        image::Rgba([20, 40, 60, 128]),
+    ));
+    for (image, format) in [(rgb, ImageFormat::Jpeg), (rgba, ImageFormat::WebP)] {
+        let mut bytes = Cursor::new(Vec::new());
+        image.write_to(&mut bytes, format).unwrap();
+        let cover = decode(bytes.get_ref()).unwrap();
+        assert_eq!(cover.dimensions(), (192, 96), "{format:?}");
+        for (actual, expected) in cover.get_pixel(96, 48).0.into_iter().zip([20, 40, 60]) {
+            assert!(
+                actual.abs_diff(expected) <= 2,
+                "{format:?}: {actual} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_decoders_keep_cmyk_colors_and_the_first_webp_frame() {
+    for (bytes, left, right) in [
+        (
+            include_bytes!("../tests/fixtures/cover-cmyk.jpg").as_slice(),
+            [255, 0, 0],
+            [0, 191, 0],
+        ),
+        (
+            include_bytes!("../tests/fixtures/cover-animated.webp").as_slice(),
+            [20, 40, 60],
+            [20, 40, 60],
+        ),
+    ] {
+        let cover = decode(bytes).unwrap();
+        assert_eq!(cover.dimensions(), (192, 96));
+        for (column, expected) in [(24, left), (168, right)] {
+            for (actual, expected) in cover.get_pixel(column, 48).0.into_iter().zip(expected) {
+                assert!(actual.abs_diff(expected) <= 2, "{actual} vs {expected}");
+            }
+        }
+    }
+}
+
+#[test]
 fn narrow_covers_keep_render_allocations_bounded_by_the_viewport() {
     for (dimensions, area) in [
         ((1, 2048), Rect::new(0, 0, 200, 20)),

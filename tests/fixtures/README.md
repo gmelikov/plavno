@@ -34,6 +34,10 @@ sox seek.flac -C 320 seek.mp3
 
 These fixtures are used only in tests and are not included in the release player.
 
+`cover-cmyk.jpg` is a synthetic 16×8 CMYK image with red and green halves.
+`cover-animated.webp` is a synthetic 16×8 lossless animation with two solid
+frames. The first is translucent and uses a different color from the second.
+
 `tagged.flac`, `tagged.mp3`, `tagged.m4a` and `tagged.ogg` contain synthetic
 silence with UTF-8 title/artist/genre tags and a generated 4×4 PNG front cover.
 The FLAC contains 30 seconds of silence for the TUI tests and has a back cover
