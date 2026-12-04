@@ -16,7 +16,7 @@ test-audio = ["objc2/catch-all"]
 
 [dependencies]
 anyhow = "1"
-plavno-platform = { version = "0.1.0", path = "crates/plavno-platform" }
+plavno-platform = { version = "=0.1.1", path = "crates/plavno-platform" }
 aes = "0.8"
 base64 = "0.22"
 ctr = "0.9"

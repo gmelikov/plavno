@@ -75,7 +75,26 @@ jobs:
           fi
 
       - name: Verify package
-        run: cargo publish --locked --dry-run --target-dir target/plavno
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path crates/plavno-platform/Cargo.toml | jq -er '.packages[].version')
+          package="plavno-platform-$version"
+          archives=$(mktemp -d)
+          trap 'rm -rf "$archives"' EXIT
+          if ! curl --fail --silent --show-error --max-time 60 --output "$archives/registry.crate" \
+            "https://static.crates.io/crates/plavno-platform/$package.crate"; then
+            echo "Publish $package to crates.io before publishing plavno" >&2
+            exit 1
+          fi
+          cargo package --locked --no-verify --target-dir target/plavno --manifest-path crates/plavno-platform/Cargo.toml
+          mkdir "$archives/local" "$archives/registry"
+          tar -xzf "target/plavno/package/$package.crate" -C "$archives/local"
+          tar -xzf "$archives/registry.crate" -C "$archives/registry"
+          if ! diff -qr --exclude=.cargo_vcs_info.json --exclude=Cargo.lock --exclude=Cargo.toml \
+            "$archives/local/$package" "$archives/registry/$package"; then
+            echo "The published $package differs from this checkout. Increment and publish the platform crate before publishing plavno." >&2
+            exit 1
+          fi
+          cargo publish --locked --dry-run --target-dir target/plavno
 
       - name: Authenticate with crates.io
         uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5

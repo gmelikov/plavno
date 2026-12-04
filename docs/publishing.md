@@ -150,6 +150,12 @@ gh workflow run release.yml --ref master -f ref=v0.2.0 -f publish=true
 Manual `publish.yml` runs default to dry run; actual publishing also requires
 selecting a matching version tag. Published crate versions are immutable.
 
+When `crates/plavno-platform` changes, increment its version and update the exact
+dependency versions and lockfiles for the player and Spotify helper. Publish the
+platform crate before publishing the player. The player workflow compares the
+platform source in the checkout to the crates.io package before verifying the
+player package.
+
 Users install the release with `cargo install plavno --locked`. ALSA/D-Bus development
 packages are required during installation; see the [README](../README.md#quick-start).
 
@@ -161,6 +167,9 @@ From a clean checkout, authenticate with `cargo login`, then run:
 cargo publish --locked --dry-run
 cargo publish --locked
 ```
+
+If the platform version is new, publish it first with
+`cargo publish --locked --manifest-path crates/plavno-platform/Cargo.toml`.
 
 Inspect archive contents with `cargo package --list`. The archive includes source,
 tests, documentation, and the license; build outputs and optional helpers are excluded.
