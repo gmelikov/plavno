@@ -969,7 +969,30 @@ impl Seek for CacheReader {
     }
 }
 
+#[cfg(test)]
 pub fn cache_input(input: Input) -> Result<Arc<CachedAudio>> {
+    cache_input_cancellable(input, &AtomicBool::new(false))
+}
+
+pub fn cache_input_cancellable(
+    mut input: Input,
+    cancelled: &AtomicBool,
+) -> Result<Arc<CachedAudio>> {
+    while let Input::Deferred {
+        input: deferred,
+        ready,
+    } = input
+    {
+        loop {
+            anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "Loading cancelled");
+            let remaining = ready.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+        input = *deferred;
+    }
     if let Input::Pipe {
         program,
         args,
@@ -1155,7 +1178,7 @@ pub fn cache_input(input: Input) -> Result<Arc<CachedAudio>> {
                 hint == "mp3",
             )
         }
-        Input::Pipe { .. } => unreachable!(),
+        Input::Pipe { .. } | Input::Deferred { .. } => unreachable!(),
     };
     let buffered_bytes = first.as_ref().map_or(0, |bytes| bytes.len() as u64);
     let mut chunks = BTreeMap::new();

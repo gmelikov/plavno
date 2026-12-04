@@ -22,10 +22,8 @@ impl StreamCache {
     }
 
     pub fn insert(&mut self, id: &str, input: &Input) {
-        let url = match input {
-            Input::Http { url, .. } | Input::Stream { url, .. } => url.as_str(),
-            Input::Pipe { request, .. } => request["url"].as_str().unwrap_or_default(),
-            Input::File(_) => return,
+        let Some(url) = input.stream_url() else {
+            return;
         };
         self.remove(id);
         let ttl = signed_url_ttl(url);

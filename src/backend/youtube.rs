@@ -597,7 +597,7 @@ impl Backend for YouTube {
             &format!("https://www.youtube.com/watch?v={}", track.id),
         ]);
         let value = self.execute(&mut command)?;
-        let input = stream(&value)?;
+        let mut input = stream(&value)?;
         if let Some(available_at) = value["available_at"].as_f64() {
             let timestamp = Duration::try_from_secs_f64(available_at)
                 .ok()
@@ -608,8 +608,10 @@ impl Backend for YouTube {
                     wait <= Duration::from_secs(120),
                     "YouTube audio is not available yet; retry later"
                 );
-                // yt-dlp waits for this deadline before downloading; early CDN requests can get 403.
-                std::thread::sleep(wait);
+                input = Input::Deferred {
+                    input: Box::new(input),
+                    ready: Instant::now() + wait,
+                };
             }
         }
         self.streams.insert(&track.id, &input);
@@ -802,7 +804,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_resolution_waits_for_the_selected_format_without_another_request() {
+    fn audio_resolution_defers_playback_without_blocking_the_service_worker() {
         let fixture = Fixture::new();
         let mut youtube = fixture.backend();
         let track: Track = serde_json::from_value(json!({
@@ -810,7 +812,7 @@ mod tests {
         }))
         .unwrap();
         for (index, ext) in ["m4a", "webm"].into_iter().enumerate() {
-            let ready = SystemTime::now() + Duration::from_millis(300);
+            let ready = SystemTime::now() + Duration::from_secs(30);
             fixture.reply(
                 index + 1,
                 json!({
@@ -818,11 +820,16 @@ mod tests {
                     "available_at":ready.duration_since(UNIX_EPOCH).unwrap().as_secs_f64()
                 }),
             );
-            youtube.resolve(&track).unwrap();
-            assert!(
-                SystemTime::now() >= ready,
-                "Audio was handed to the downloader before YouTube allowed playback"
-            );
+            let Input::Deferred { input, ready } = youtube.resolve(&track).unwrap() else {
+                panic!("Audio was handed to the downloader without an availability deadline");
+            };
+            assert!(ready > Instant::now());
+            assert_eq!(matches!(*input, Input::Http { .. }), ext == "m4a");
+            assert!(matches!(
+                youtube.resolve(&track).unwrap(),
+                Input::Deferred { .. }
+            ));
+            youtube.invalidate_stream(&track);
         }
         assert_eq!(fixture.calls().len(), 2);
     }

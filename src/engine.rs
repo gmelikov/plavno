@@ -334,7 +334,9 @@ impl Engine {
                                                 !cancel.load(Ordering::Relaxed),
                                                 "Loading cancelled"
                                             );
-                                            let buffer = crate::audio::cache_input(input)?;
+                                            let buffer = crate::audio::cache_input_cancellable(
+                                                input, &cancel,
+                                            )?;
                                             anyhow::ensure!(
                                                 !cancel.load(Ordering::Relaxed),
                                                 "Loading cancelled"
@@ -364,12 +366,18 @@ impl Engine {
                                     if cancel.load(Ordering::Relaxed) {
                                         continue;
                                     }
+                                    let load_cancel = cancel.clone();
                                     prepare(
                                         &tx,
                                         epoch,
                                         serial,
                                         track,
-                                        move || crate::audio::cache_input(input),
+                                        move || {
+                                            crate::audio::cache_input_cancellable(
+                                                input,
+                                                &load_cancel,
+                                            )
+                                        },
                                         cancel,
                                         Preparation::Playback(0.0),
                                     );

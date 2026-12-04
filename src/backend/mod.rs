@@ -92,7 +92,22 @@ pub enum Input {
         request: serde_json::Value,
         quality: String,
     },
+    Deferred {
+        input: Box<Self>,
+        ready: std::time::Instant,
+    },
     File(PathBuf),
+}
+
+impl Input {
+    fn stream_url(&self) -> Option<&str> {
+        match self {
+            Self::Http { url, .. } | Self::Stream { url, .. } => Some(url),
+            Self::Pipe { request, .. } => request["url"].as_str(),
+            Self::Deferred { input, .. } => input.stream_url(),
+            Self::File(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
