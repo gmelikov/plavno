@@ -35,12 +35,47 @@ use ratatui::{
     text::Line,
     widgets::{Block, BorderType, Paragraph, Widget, Wrap},
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use unicode_width::UnicodeWidthStr;
 
-struct TerminalGuard;
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
+#[derive(Default)]
+struct TerminalGuard {
+    restored: Arc<AtomicBool>,
+    #[cfg(unix)]
+    stop: Arc<AtomicBool>,
+    #[cfg(unix)]
+    signals: Vec<signal_hook::SigId>,
+}
+
+impl TerminalGuard {
+    fn new() -> Result<Self> {
+        #[allow(unused_mut)]
+        let mut guard = Self::default();
+        #[cfg(unix)]
+        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            guard
+                .signals
+                .push(signal_hook::flag::register(signal, guard.stop.clone())?);
+        }
+        let restore = guard.restored.clone();
+        let panic_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            Self::restore(&restore);
+            panic_hook(info);
+        }));
+        Ok(guard)
+    }
+
+    fn restore(restored: &AtomicBool) {
+        if restored.swap(true, Ordering::Relaxed) {
+            return;
+        }
         #[cfg(not(windows))]
         let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         let _ = execute!(
@@ -51,6 +86,16 @@ impl Drop for TerminalGuard {
             DisableMouseCapture
         );
         ratatui::restore();
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        Self::restore(&self.restored);
+        #[cfg(unix)]
+        for signal in self.signals.drain(..) {
+            signal_hook::low_level::unregister(signal);
+        }
     }
 }
 
@@ -136,12 +181,7 @@ pub fn run(
         None
     };
     let mut sixel = crate::sixel::Presenter::new(options.sixel_update);
-    let panic_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        ratatui::restore();
-        panic_hook(info);
-    }));
-    let guard = TerminalGuard;
+    let guard = TerminalGuard::new()?;
     enable_raw_mode()?;
     execute!(std::io::stdout(), EnterAlternateScreen)?;
     let mut terminal = Terminal::new(TerminalBackend::new(std::io::stdout()))?;
@@ -201,6 +241,10 @@ pub fn run(
         View::Sources(SourceView::new(engine.services.clone(), engine.source))
     };
     loop {
+        #[cfg(unix)]
+        if guard.stop.load(Ordering::Relaxed) {
+            break;
+        }
         #[cfg(any(target_os = "macos", windows))]
         if let Some(controls) = &media_controls {
             controls.poll();
@@ -323,7 +367,9 @@ pub fn run(
             }
             Ok(Event::Terminal(event::Event::Resize(_, _))) => {
                 if cell_size.is_some() {
-                    cell_size = Some(crate::sixel::CellSize::read()?);
+                    if let Ok(size) = crate::sixel::CellSize::read() {
+                        cell_size = Some(size);
+                    }
                     visual.release_sixel_buffers();
                     sixel.invalidate();
                 }

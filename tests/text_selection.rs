@@ -686,11 +686,12 @@ fn tui_sixel_update_modes_preserve_menus_controls_and_resize() {
             screen_text(bytes).contains("tone") && has_sixel_since(bytes, since)
         });
 
+        // A terminal can temporarily omit pixel dimensions during a resize.
         let size = libc::winsize {
             ws_row: 32,
             ws_col: 72,
-            ws_xpixel: 576,
-            ws_ypixel: 512,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
         };
         let since = output.len();
         assert_eq!(
@@ -719,6 +720,30 @@ fn tui_sixel_update_modes_preserve_menus_controls_and_resize() {
             bytes.windows(8).any(|chunk| chunk == b"\x1b[?1049l")
         });
     }
+}
+
+#[test]
+fn tui_sigterm_restores_terminal_modes() {
+    let (mut fixture, mut master) = spawn_player(&["--no-wave"]);
+    let mut output = Vec::new();
+    read_until(&mut master, &mut output, |bytes| {
+        screen_text(bytes).contains("tone")
+    });
+    assert_eq!(
+        unsafe { libc::kill(fixture.child.id() as i32, libc::SIGTERM) },
+        0
+    );
+    read_until(&mut master, &mut output, |bytes| {
+        bytes.windows(8).any(|chunk| chunk == b"\x1b[?1049l")
+    });
+    let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
+    assert_eq!(
+        unsafe { libc::tcgetattr(master.as_raw_fd(), &mut settings) },
+        0
+    );
+    assert_ne!(settings.c_lflag & libc::ICANON, 0);
+    assert_ne!(settings.c_lflag & libc::ECHO, 0);
+    assert!(fixture.child.wait().unwrap().success());
 }
 
 #[test]
