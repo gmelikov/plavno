@@ -622,6 +622,13 @@ impl Engine {
         self.stopped = false;
         self.paused = false;
         let mut track = entry.track.clone();
+        if track.cover_edge.is_none()
+            && let Some(url) = track.cover_url.as_deref()
+            && let Some((url, edge)) = crate::backend::resize_legacy_cover(&entry.source, url)
+        {
+            track.cover_url = Some(url);
+            track.cover_edge = Some(edge);
+        }
         if track.source.is_empty() && (self.services.len() > 1 || entry.source != self.source) {
             track.source = entry.source.clone();
         }
@@ -1534,7 +1541,9 @@ impl Engine {
             }
             return Some(crate::artwork::CoverSource::Embedded(file_url));
         }
-        Some(crate::artwork::CoverSource::Remote(url))
+        track
+            .remote_cover()
+            .map(crate::artwork::CoverSource::Remote)
     }
     pub fn playback_status(&self) -> &'static str {
         if self.stopped
@@ -1636,6 +1645,7 @@ mod tests {
             artist: String::new(),
             duration: Some(120.0),
             cover_url: None,
+            cover_edge: None,
             genre: None,
             batch: format!("batch-{id}"),
         }
@@ -2771,6 +2781,10 @@ mod tests {
         remote_https.source = "vk".into();
         remote_https.cover_url = Some("https://cdn.example/cover.jpg".into());
         engine.selected = Some(remote_https);
+        assert_eq!(engine.media_cover(), None);
+        engine.selected.as_mut().unwrap().cover_edge = Some(501);
+        assert_eq!(engine.media_cover(), None);
+        engine.selected.as_mut().unwrap().cover_edge = Some(500);
         assert_eq!(
             engine.media_cover(),
             Some(crate::artwork::CoverSource::Remote(

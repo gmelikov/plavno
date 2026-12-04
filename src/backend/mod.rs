@@ -22,7 +22,10 @@ pub use yandex::network_error_at;
 pub use youtube::YouTube;
 
 use anyhow::Result;
-use std::path::PathBuf;
+use std::{cmp::Reverse, path::PathBuf};
+
+const PREFERRED_COVER_EDGE: u16 = 400;
+const MAX_COVER_EDGE: u16 = 500;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Track {
@@ -35,18 +38,49 @@ pub struct Track {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_edge: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genre: Option<String>,
     #[serde(skip)]
     pub batch: String,
 }
 
 impl Track {
+    pub fn remote_cover(&self) -> Option<&str> {
+        self.cover_edge
+            .filter(|edge| (1..=MAX_COVER_EDGE).contains(edge))?;
+        self.cover_url.as_deref()
+    }
+
     pub fn cache_key(&self) -> String {
         if self.source.is_empty() {
             self.id.clone()
         } else {
             format!("{}:{}", self.source, self.id)
         }
+    }
+}
+
+fn cover_edge(width: u64, height: u64) -> Option<u16> {
+    let edge = width.max(height);
+    (width > 0 && height > 0 && edge <= u64::from(MAX_COVER_EDGE)).then_some(edge as u16)
+}
+
+fn cover_priority(edge: u16) -> (u16, Reverse<u16>) {
+    (edge.abs_diff(PREFERRED_COVER_EDGE), Reverse(edge))
+}
+
+fn cover_dimensions(size: &str) -> Option<(u64, u64)> {
+    let (width, height) = size.split_once('x')?;
+    Some((width.parse().ok()?, height.parse().ok()?))
+}
+
+pub(crate) fn resize_legacy_cover(source: &str, url: &str) -> Option<(String, u16)> {
+    match source {
+        "yandex" => yandex::sized_cover_url(url),
+        "soundcloud" => soundcloud::cover_url(url),
+        "vk" => vk::sized_cover_url(url),
+        _ => None,
     }
 }
 

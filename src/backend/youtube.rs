@@ -457,11 +457,10 @@ fn tracks(value: &Value, seen: &mut HashSet<String>) -> Result<Vec<Track>> {
             {
                 return None;
             }
-            let cover = entry["thumbnails"].as_array().and_then(|v| {
-                v.iter()
-                    .rev()
-                    .find_map(|v| v["url"].as_str().and_then(super::remote_cover_url))
-            });
+            let (cover_url, cover_edge) = entry["thumbnails"]
+                .as_array()
+                .and_then(|images| thumbnail_url(images))
+                .unzip();
             Some(Track {
                 source: String::new(),
                 id: id.into(),
@@ -473,13 +472,26 @@ fn tracks(value: &Value, seen: &mut HashSet<String>) -> Result<Vec<Track>> {
                     .unwrap_or_default()
                     .into(),
                 duration: entry["duration"].as_f64(),
-                cover_url: cover,
+                cover_url,
+                cover_edge,
                 genre: None,
                 batch: String::new(),
             })
         })
         .take(25)
         .collect())
+}
+
+fn thumbnail_url(images: &[Value]) -> Option<(String, u16)> {
+    images
+        .iter()
+        .rev()
+        .filter_map(|image| {
+            let url = image["url"].as_str().and_then(super::remote_cover_url)?;
+            let edge = super::cover_edge(image["width"].as_u64()?, image["height"].as_u64()?)?;
+            Some((url, edge))
+        })
+        .min_by_key(|(_, edge)| super::cover_priority(*edge))
 }
 
 fn stream(value: &Value) -> Result<Input> {
@@ -689,9 +701,30 @@ mod tests {
     }
 
     #[test]
+    fn prefers_400_and_caps_both_thumbnail_dimensions() {
+        let images = [
+            json!({"url":"https://cdn.test/square","width":400,"height":400}),
+            json!({"url":"https://cdn.test/small","width":300,"height":300}),
+            json!({"url":"https://cdn.test/maximum","width":500,"height":500}),
+            json!({"url":"https://cdn.test/large","width":501,"height":400}),
+            json!({"url":"https://cdn.test/tall","width":300,"height":600}),
+            json!({"url":"https://cdn.test/unknown"}),
+        ];
+        assert_eq!(
+            thumbnail_url(&images),
+            Some(("https://cdn.test/square".into(), 400))
+        );
+        assert_eq!(
+            thumbnail_url(&images[1..]),
+            Some(("https://cdn.test/maximum".into(), 500))
+        );
+        assert_eq!(thumbnail_url(&images[3..]), None);
+    }
+
+    #[test]
     fn public_radio_uses_flat_batches_and_only_resolves_selected_tracks() {
         let fixture = Fixture::new();
-        let first = json!({"entries":[{"id":"5LGUgChapj4","title":"seed"},{"id":"9EcDe6qS0Xc","title":"Track","channel":"Artist","duration":181,"thumbnails":[{"url":"https://cover.test/a.jpg"}]},{"id":"9EcDe6qS0Xc"},{"id":"abcdefghijk","live_status":"is_live"},null]});
+        let first = json!({"entries":[{"id":"5LGUgChapj4","title":"seed"},{"id":"9EcDe6qS0Xc","title":"Track","channel":"Artist","duration":181,"thumbnails":[{"url":"https://cover.test/a.jpg","width":400,"height":400}]},{"id":"9EcDe6qS0Xc"},{"id":"abcdefghijk","live_status":"is_live"},null]});
         fixture.reply(1, first.clone());
         fixture.reply(2, json!({"url":"https://cdn.test/audio?sig=private","ext":"webm","protocol":"https","acodec":"opus","abr":128,"http_headers":{"User-Agent":"fixture","Cookie":"secret","Host":"evil.test"}}));
         fixture.reply(
@@ -875,6 +908,7 @@ mod tests {
                 artist: "Artist".into(),
                 duration: None,
                 cover_url: None,
+                cover_edge: None,
                 genre: None,
                 batch: String::new(),
             })

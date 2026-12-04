@@ -246,6 +246,7 @@ fn local_track(path: &Path) -> Result<Track> {
             .cover
             .as_ref()
             .map(|_| format!("{}{id}", crate::local_metadata::COVER_PREFIX)),
+        cover_edge: None,
         id,
         title: metadata.title.unwrap_or_else(|| {
             path.file_stem()

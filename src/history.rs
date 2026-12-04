@@ -255,6 +255,7 @@ mod tests {
                 artist: "My artist".into(),
                 duration: Some(60.0),
                 cover_url: Some("https://example.com/cover.jpg".into()),
+                cover_edge: None,
                 genre: None,
                 batch: "old-session".into(),
             },

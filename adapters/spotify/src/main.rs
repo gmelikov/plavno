@@ -3,11 +3,12 @@ use librespot_core::{
     Session, SpotifyId, SpotifyUri, authentication::Credentials, cache::Cache,
     config::SessionConfig, http_client::HttpClientError,
 };
-use librespot_metadata::audio::{AudioItem, UniqueFields, file::AudioFileFormat};
+use librespot_metadata::audio::{AudioItem, UniqueFields, file::AudioFileFormat, item::CoverImage};
 use librespot_protocol::storage_resolve::StorageResolveResponse;
 use protobuf::Message;
 use serde_json::{Value, json};
 use std::{
+    cmp::Reverse,
     collections::HashSet,
     fs,
     io::{BufRead, Write},
@@ -30,6 +31,17 @@ fn is_rate_limit(error: &anyhow::Error) -> bool {
         });
         matches!(http, Some(HttpClientError::StatusCode(status)) if status.as_u16() == 429)
     })
+}
+
+fn cover_url(covers: &[CoverImage]) -> Option<(&str, u16)> {
+    covers
+        .iter()
+        .filter_map(|cover| {
+            let edge = cover.width.max(cover.height);
+            (!cover.url.is_empty() && cover.width > 0 && cover.height > 0 && edge <= 500)
+                .then_some((cover.url.as_str(), edge as u16))
+        })
+        .min_by_key(|(_, edge)| (edge.abs_diff(400), Reverse(*edge)))
 }
 
 fn private(path: &Path) -> Result<()> {
@@ -137,7 +149,8 @@ impl Spotify {
                     .join(", "),
                 _ => String::new(),
             };
-            results.push(json!({"id":item.uri,"title":item.name,"artist":artist,"duration":f64::from(item.duration_ms)/1000.,"cover_url":item.covers.first().map(|c| c.url.as_str())}));
+            let (cover_url, cover_edge) = cover_url(&item.covers).unzip();
+            results.push(json!({"id":item.uri,"title":item.name,"artist":artist,"duration":f64::from(item.duration_ms)/1000.,"cover_url":cover_url,"cover_edge":cover_edge}));
         }
         ensure!(
             !results.is_empty(),
@@ -304,6 +317,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spotify_prefers_400_and_caps_both_cover_dimensions() {
+        let cover = |url: &str, width, height| CoverImage {
+            url: url.into(),
+            width,
+            height,
+            size: Default::default(),
+        };
+        let covers = [
+            cover("large", 640, 640),
+            cover("unknown", 0, 0),
+            cover("tall", 400, 501),
+            cover("small", 64, 64),
+            cover("preferred", 400, 400),
+        ];
+        assert_eq!(cover_url(&covers), Some(("preferred", 400)));
+        assert_eq!(cover_url(&covers[..4]), Some(("small", 64)));
+        assert_eq!(cover_url(&covers[..3]), None);
+    }
 
     #[test]
     fn spotify_http_rate_limit_is_detected_without_using_error_text() {

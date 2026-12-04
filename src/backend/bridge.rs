@@ -254,7 +254,7 @@ impl Backend for Bridge {
 
 fn sanitize_covers(tracks: &mut [Track]) {
     for track in tracks {
-        track.cover_url = track.cover_url.as_deref().and_then(super::remote_cover_url);
+        track.cover_url = track.remote_cover().and_then(super::remote_cover_url);
     }
 }
 
@@ -314,6 +314,7 @@ mod tests {
                 artist: "Artist".into(),
                 duration: None,
                 cover_url: Some("embedded:file:///etc/passwd".into()),
+                cover_edge: None,
                 genre: None,
                 batch: String::new(),
             },
@@ -324,6 +325,7 @@ mod tests {
                 artist: "Artist".into(),
                 duration: None,
                 cover_url: Some("https://cdn.example/cover.jpg".into()),
+                cover_edge: Some(400),
                 genre: None,
                 batch: String::new(),
             },

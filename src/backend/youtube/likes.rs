@@ -184,13 +184,10 @@ fn music_track(item: &Value) -> Option<Track> {
             })
         })
         .map(|s| s as f64);
-    let cover_url = find(item, "thumbnails")
+    let (cover_url, cover_edge) = find(item, "thumbnails")
         .and_then(Value::as_array)
-        .and_then(|t| {
-            t.iter()
-                .rev()
-                .find_map(|t| t["url"].as_str().and_then(super::super::remote_cover_url))
-        });
+        .and_then(|images| super::thumbnail_url(images))
+        .unzip();
     Some(Track {
         source: "ytmusic".into(),
         id: id.into(),
@@ -198,6 +195,7 @@ fn music_track(item: &Value) -> Option<Track> {
         artist,
         duration,
         cover_url,
+        cover_edge,
         genre: None,
         batch: String::new(),
     })
@@ -541,6 +539,7 @@ pub(super) mod tests {
             artist: "Artist".into(),
             duration: None,
             cover_url: None,
+            cover_edge: None,
             genre: None,
             batch: String::new(),
         }
@@ -555,7 +554,7 @@ pub(super) mod tests {
             "overlay":{"watchEndpoint":{"videoId":id,"watchEndpointMusicSupportedConfigs":{"watchEndpointMusicConfig":{"musicVideoType":"MUSIC_VIDEO_TYPE_ATV"}}}},
             "flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song"}]}}},{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Artist"}]}}}],
             "fixedColumns":[{"musicResponsiveListItemFixedColumnRenderer":{"text":{"runs":[{"text":"3:12"}]}}}],
-            "thumbnail":{"thumbnails":[{"url":"https://example.invalid/cover.jpg"}]}
+            "thumbnail":{"thumbnails":[{"url":"https://example.invalid/cover.jpg","width":400,"height":400}]}
         }})
     }
 

@@ -72,7 +72,7 @@ impl Snapshot {
                 .unwrap(),
                 title: track.title.clone(),
                 artist: track.artist.clone(),
-                cover_url: track.cover_url.clone(),
+                cover_url: track.remote_cover().map(str::to_owned),
                 length: track
                     .duration
                     .filter(|d| d.is_finite() && *d >= 0.0)

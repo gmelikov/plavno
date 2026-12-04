@@ -168,6 +168,7 @@ mod tests {
             artist: "Artist".into(),
             duration: None,
             cover_url: None,
+            cover_edge: None,
             genre: None,
             batch: "session".into(),
         }

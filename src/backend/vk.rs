@@ -702,29 +702,52 @@ fn track_id(value: &Value) -> Option<String> {
 }
 
 fn parse_track(item: &Value) -> Option<Track> {
+    let (cover_url, cover_edge) = cover_url(item).unzip();
     Some(Track {
         source: String::new(),
         id: track_id(item)?,
         title: item["title"].as_str()?.into(),
         artist: item["artist"].as_str().unwrap_or_default().into(),
         duration: item["duration"].as_f64(),
-        cover_url: item["track_covers"]
-            .as_array()
-            .and_then(|covers| covers.last())
-            .and_then(Value::as_str)
-            .or_else(|| {
-                ["photo_1200", "photo_600", "photo_300", "photo_135"]
-                    .iter()
-                    .find_map(|size| {
-                        item["album"]["thumb"][size]
-                            .as_str()
-                            .or_else(|| item["thumb"][size].as_str())
-                    })
-            })
-            .and_then(super::remote_cover_url),
+        cover_url,
+        cover_edge,
         genre: None,
         batch: String::new(),
     })
+}
+
+fn cover_url(item: &Value) -> Option<(String, u16)> {
+    let named = [
+        ("photo_400", 400),
+        ("photo_500", 500),
+        ("photo_300", 300),
+        ("photo_270", 270),
+        ("photo_135", 135),
+    ]
+    .into_iter()
+    .filter_map(|(key, edge)| {
+        [&item["album"]["thumb"][key], &item["thumb"][key]]
+            .into_iter()
+            .find_map(|value| value.as_str().and_then(super::remote_cover_url))
+            .map(|url| (url, edge))
+    });
+    let urls = item["track_covers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter_map(|value| sized_cover_url(value.as_str()?));
+    named
+        .chain(urls)
+        .min_by_key(|(_, edge)| super::cover_priority(*edge))
+}
+
+pub(super) fn sized_cover_url(address: &str) -> Option<(String, u16)> {
+    let address = super::remote_cover_url(address)?;
+    let url = url::Url::parse(&address).ok()?;
+    let (_, size) = url.query_pairs().find(|(key, _)| key == "size")?;
+    let (width, height) = super::cover_dimensions(&size)?;
+    Some((address, super::cover_edge(width, height)?))
 }
 
 fn audio_liked(audio: &Value, user: i64) -> Result<bool> {
@@ -1220,6 +1243,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn cover_sizing_prefers_a_known_adequate_image() {
+        let mut item = json!({"track_covers":["https://cdn.test/400?size=400x400", "https://cdn.test/unknown", "https://cdn.test/600?size=600x600", "file:///tmp/cover"],
+            "album":{"thumb":{"photo_1200":"https://cdn.test/1200", "photo_300":"https://cdn.test/300", "photo_135":"https://cdn.test/135"}}});
+        assert_eq!(
+            cover_url(&item),
+            Some(("https://cdn.test/400?size=400x400".into(), 400))
+        );
+        item["track_covers"][0] = Value::Null;
+        assert_eq!(cover_url(&item), Some(("https://cdn.test/300".into(), 300)));
+        item["album"]["thumb"]["photo_300"] = Value::Null;
+        assert_eq!(cover_url(&item), Some(("https://cdn.test/135".into(), 135)));
+        item["album"]["thumb"]["photo_135"] = Value::Null;
+        assert_eq!(cover_url(&item), None);
+    }
+
+    #[test]
     fn http_429_blocks_vk_requests_after_restart_for_the_same_account() {
         let directory = std::env::temp_dir().join(format!(
             "plavno-vk-backoff-{}-{}",
@@ -1525,7 +1564,7 @@ mod tests {
 
     #[test]
     fn tuned_mixes_use_numeric_options_ids_cache_streams_and_filter_history() {
-        let audio = json!({"id":9,"owner_id":-2,"title":"Track","artist":"Artist","url":"https://audio.example/track.mp3","album":{"thumb":{"photo_600":"https://cover.example/600.jpg"}}});
+        let audio = json!({"id":9,"owner_id":-2,"title":"Track","artist":"Artist","url":"https://audio.example/track.mp3","album":{"thumb":{"photo_300":"https://cover.example/300.jpg"}}});
         let (base, server) = web::fixture_server(|_| {
             vec![
                 json!({"response":[{"id":123}]}).to_string(),
@@ -1548,7 +1587,7 @@ mod tests {
             assert_eq!(tracks.len(), 1);
             assert_eq!(
                 tracks[0].cover_url.as_deref(),
-                Some("https://cover.example/600.jpg")
+                Some("https://cover.example/300.jpg")
             );
             assert!(matches!(
                 backend.resolve(&tracks[0]).unwrap(),
@@ -1688,6 +1727,7 @@ mod tests {
             artist: "Artist".into(),
             duration: Some(120.0),
             cover_url: None,
+            cover_edge: None,
             genre: None,
             batch: String::new(),
         }

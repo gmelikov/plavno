@@ -252,6 +252,7 @@ fn metadata(item: &Value) -> Option<Track> {
     {
         return None;
     }
+    let (cover_url, cover_edge) = item["artwork_url"].as_str().and_then(cover_url).unzip();
     Some(Track {
         source: String::new(),
         id: item["id"].as_u64()?.to_string(),
@@ -262,16 +263,41 @@ fn metadata(item: &Value) -> Option<Track> {
             .unwrap_or_default()
             .into(),
         duration: item["duration"].as_f64().map(|ms| ms / 1000.0),
-        cover_url: item["artwork_url"]
-            .as_str()
-            .map(|url| url.replace("-large.", "-t500x500."))
-            .and_then(|url| super::remote_cover_url(&url)),
+        cover_url,
+        cover_edge,
         genre: item["genre"]
             .as_str()
             .filter(|genre| !genre.trim().is_empty())
             .map(str::to_owned),
         batch: String::new(),
     })
+}
+
+pub(super) fn cover_url(address: &str) -> Option<(String, u16)> {
+    let address = address.trim();
+    let mut url = url::Url::parse(address).ok()?;
+    let host = url.host_str()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if !host.ends_with(".sndcdn.com") {
+        return None;
+    }
+    let (path, variant) = url.path().strip_suffix(".jpg")?.rsplit_once('-')?;
+    let dimensions = variant.strip_prefix('t').and_then(super::cover_dimensions);
+    let advertised = dimensions.and_then(|(width, height)| super::cover_edge(width, height));
+    if url.query().is_none() && (dimensions.is_some() || matches!(variant, "large" | "original")) {
+        if let Some(edge) = advertised
+            && super::cover_priority(edge) <= super::cover_priority(500)
+        {
+            return Some((address.to_owned(), edge));
+        }
+        // SoundCloud serves t500x500 but has no t400x400 rendition.
+        let sized_path = format!("{path}-t500x500.jpg");
+        url.set_path(&sized_path);
+        return Some((url.into(), 500));
+    }
+    Some((address.to_owned(), advertised?))
 }
 
 fn format_rank(format: &Value) -> Option<(bool, u32)> {
@@ -589,12 +615,12 @@ mod tests {
             format_rank(&json!({"preset":"aac_256k","quality":"hq","format":{"protocol":"hls"}}))
                 > format_rank(&json!({"preset":"mp3_128k","format":{"protocol":"progressive"}}))
         );
-        let track = metadata(&json!({"id":12,"title":"A &amp; B","duration":120000,"user":{"username":"Artist"},"artwork_url":"https://cdn.example/cover-large.jpg"})).unwrap();
+        let track = metadata(&json!({"id":12,"title":"A &amp; B","duration":120000,"user":{"username":"Artist"},"artwork_url":"https://i1.sndcdn.com/cover-large.jpg"})).unwrap();
         assert_eq!(track.title, "A & B");
         assert_eq!(track.duration, Some(120.0));
         assert_eq!(
             track.cover_url.as_deref(),
-            Some("https://cdn.example/cover-t500x500.jpg")
+            Some("https://i1.sndcdn.com/cover-t500x500.jpg")
         );
         for invalid in ["embedded:file:///etc/passwd", "file:///etc/passwd"] {
             let track = metadata(&json!({
@@ -607,5 +633,21 @@ mod tests {
             .unwrap();
             assert_eq!(track.cover_url, None);
         }
+    }
+
+    #[test]
+    fn cover_sizing_requests_supported_sizes_and_preserves_a_bounded_signed_url() {
+        for address in [
+            "https://example.test/cover-large.jpg",
+            "https://i1.sndcdn.com/cover-t600x600.jpg?signature=test",
+        ] {
+            assert_eq!(cover_url(address), None);
+        }
+        let signed = "https://i1.sndcdn.com/cover-t400x400.jpg?signature=test";
+        assert_eq!(cover_url(signed), Some((signed.into(), 400)));
+        assert_eq!(
+            cover_url("https://i1.sndcdn.com/cover-t1080x1080.jpg"),
+            Some(("https://i1.sndcdn.com/cover-t500x500.jpg".into(), 500))
+        );
     }
 }

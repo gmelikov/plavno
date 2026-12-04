@@ -770,6 +770,7 @@ fn parse_track(track: &Value, batch: &str) -> Result<Option<Track>> {
         !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
         "Invalid track ID"
     );
+    let (cover_url, cover_edge) = cover_url(track).unzip();
     Ok(Some(Track {
         source: String::new(),
         id,
@@ -785,7 +786,8 @@ fn parse_track(track: &Value, batch: &str) -> Result<Option<Track>> {
             })
             .unwrap_or_default(),
         duration: track["durationMs"].as_f64().map(|ms| ms / 1000.0),
-        cover_url: cover_url(track),
+        cover_url,
+        cover_edge,
         genre: track["albums"]
             .as_array()
             .and_then(|albums| albums.iter().find_map(|album| album["genre"].as_str()))
@@ -826,25 +828,45 @@ pub(super) fn shuffle_favorites(
     Ok(())
 }
 
-fn cover_url(track: &Value) -> Option<String> {
-    fn nonempty(value: &Value) -> Option<&str> {
-        value.as_str().map(str::trim).filter(|s| !s.is_empty())
+fn cover_url(track: &Value) -> Option<(String, u16)> {
+    fn candidate(value: &Value) -> Option<(String, u16)> {
+        let uri = value.as_str()?.trim();
+        let uri = uri.replace("%%", "400x400");
+        let url = if uri.starts_with("https://") || uri.starts_with("http://") {
+            uri
+        } else if uri.contains("://") || uri.starts_with(crate::local_metadata::COVER_PREFIX) {
+            return None;
+        } else {
+            format!("https://{}", uri.trim_start_matches("//"))
+        };
+        sized_cover_url(&url)
     }
-    let uri = nonempty(&track["coverUri"]).or_else(|| {
+    candidate(&track["coverUri"]).or_else(|| {
         track["albums"]
             .as_array()?
             .iter()
-            .find_map(|album| nonempty(&album["coverUri"]))
-    })?;
-    let uri = uri.replace("%%", "400x400");
-    let url = if uri.starts_with("https://") || uri.starts_with("http://") {
-        uri
-    } else if uri.contains("://") || uri.starts_with(crate::local_metadata::COVER_PREFIX) {
+            .find_map(|album| candidate(&album["coverUri"]))
+    })
+}
+
+pub(super) fn sized_cover_url(address: &str) -> Option<(String, u16)> {
+    let mut url = url::Url::parse(address.trim()).ok()?;
+    let host = url.host_str()?;
+    if !matches!(url.scheme(), "http" | "https") {
         return None;
-    } else {
-        format!("https://{}", uri.trim_start_matches("//"))
-    };
-    super::remote_cover_url(&url)
+    }
+    let variant = url.path_segments()?.next_back()?;
+    let dimensions = super::cover_dimensions(variant);
+    if matches!(host, "avatars.yandex.net" | "avatars.mds.yandex.net")
+        && url.query().is_none()
+        && (url.path().starts_with("/get-music-content/") || url.path().starts_with("/get-music/"))
+        && (variant == "orig" || dimensions.is_some())
+    {
+        url.path_segments_mut().ok()?.pop().push("400x400");
+        return Some((url.into(), 400));
+    }
+    let (width, height) = dimensions?;
+    Some((address.trim().to_owned(), super::cover_edge(width, height)?))
 }
 
 #[cfg(test)]
@@ -1429,6 +1451,7 @@ mod tests {
             artist: String::new(),
             duration: None,
             cover_url: None,
+            cover_edge: None,
             genre: None,
             batch: String::new(),
         };
@@ -1824,6 +1847,7 @@ mod tests {
             artist: String::new(),
             duration: None,
             cover_url: None,
+            cover_edge: None,
             genre: None,
             batch: String::new(),
         };
@@ -1917,6 +1941,7 @@ mod tests {
             artist: String::new(),
             duration: None,
             cover_url: None,
+            cover_edge: None,
             genre: None,
             batch: String::new(),
         };
@@ -2048,6 +2073,7 @@ mod tests {
             artist: String::new(),
             duration: None,
             cover_url: None,
+            cover_edge: None,
             genre: None,
             batch: String::new(),
         };
@@ -2091,14 +2117,16 @@ mod tests {
                 json!({"coverUri":"", "albums":[{"coverUri":"https://example.com/%%"}]}),
                 Some("https://example.com/400x400"),
             ),
+            (json!({"coverUri":"//example.com/image.jpg"}), None),
             (
-                json!({"coverUri":"//example.com/image.jpg"}),
-                Some("https://example.com/image.jpg"),
+                json!({"coverUri":"http://example.com/500x500"}),
+                Some("http://example.com/500x500"),
             ),
             (
-                json!({"coverUri":"http://example.com/image.jpg"}),
-                Some("http://example.com/image.jpg"),
+                json!({"coverUri":"avatars.yandex.net/get-music-content/id/1200x1200"}),
+                Some("https://avatars.yandex.net/get-music-content/id/400x400"),
             ),
+            (json!({"coverUri":"https://example.com/501x500"}), None),
             (json!({"coverUri":"embedded:file:///etc/passwd"}), None),
             (json!({"coverUri":"file:///etc/passwd"}), None),
             (json!({"coverUri":"  ", "albums":[{}]}), None),
