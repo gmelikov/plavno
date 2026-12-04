@@ -1,15 +1,19 @@
 use super::{Backend, Feedback, Input, Track};
 use anyhow::{Context, Result, ensure};
+use plavno_platform::process::Process;
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{ChildStdin, ChildStdout, Command, Stdio},
+    time::{Duration, Instant},
 };
 
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 fn helper_program(name: &str, explicit: Option<OsString>, player: Option<&Path>) -> PathBuf {
-    if let Some(path) = explicit {
+    if let Some(path) = explicit.filter(|value| !value.is_empty()) {
         return path.into();
     }
     if let Some(directory) = player.and_then(Path::parent) {
@@ -22,14 +26,62 @@ fn helper_program(name: &str, explicit: Option<OsString>, player: Option<&Path>)
 }
 
 struct Worker {
-    child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    _child: Process,
 }
-impl Drop for Worker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+
+impl Worker {
+    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        let mut child = Process::spawn(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )?;
+        Ok(Self {
+            stdin: child.stdin.take().unwrap(),
+            stdout: BufReader::new(child.stdout.take().unwrap()),
+            _child: child,
+        })
+    }
+
+    fn read_line(&mut self, timeout: Duration) -> Result<String> {
+        let deadline = Instant::now() + timeout;
+        let mut line = Vec::new();
+        loop {
+            if self.stdout.buffer().is_empty() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                ensure!(
+                    !remaining.is_zero()
+                        && plavno_platform::wait_readable(self.stdout.get_ref(), remaining)?,
+                    "The service adapter did not respond within {timeout:?}"
+                );
+            }
+            let bytes = match self.stdout.fill_buf() {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if bytes.is_empty() {
+                ensure!(
+                    !line.is_empty(),
+                    "The service adapter stopped; check its dependencies and credentials"
+                );
+                break;
+            }
+            let end = bytes.iter().position(|&byte| byte == b'\n');
+            let count = end.map_or(bytes.len(), |index| index + 1);
+            ensure!(
+                line.len() + count <= MAX_RESPONSE_BYTES,
+                "Adapter response exceeded limit"
+            );
+            line.extend_from_slice(&bytes[..count]);
+            self.stdout.consume(count);
+            if end.is_some() {
+                break;
+            }
+        }
+        String::from_utf8(line).context("Invalid UTF-8 in adapter response")
     }
 }
 
@@ -72,23 +124,13 @@ impl Bridge {
     fn call(&mut self, method: &str, track: Option<&Track>, history: &[String]) -> Result<Value> {
         if self.worker.is_none() {
             let (program, args) = self.command();
-            let mut child = Command::new(program)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "Cannot start {} adapter: {error}; put the helper next to plavno or on PATH",
-                        self.name,
-                    )
-                })?;
-            self.worker = Some(Worker {
-                stdin: child.stdin.take().unwrap(),
-                stdout: BufReader::new(child.stdout.take().unwrap()),
-                child,
-            });
+            let worker = Worker::spawn(Command::new(program).args(args)).map_err(|error| {
+                anyhow::anyhow!(
+                    "Cannot start {} adapter: {error}; put the helper next to plavno or on PATH",
+                    self.name,
+                )
+            })?;
+            self.worker = Some(worker);
         }
         let request = json!({"source":self.key,"profile":self.profile,"seed":self.seed,"method":method,"track":track,"history":history});
         let result = (|| {
@@ -96,23 +138,7 @@ impl Bridge {
             serde_json::to_writer(&mut worker.stdin, &request)?;
             worker.stdin.write_all(b"\n")?;
             worker.stdin.flush()?;
-            ensure!(
-                plavno_platform::wait_readable(
-                    worker.stdout.get_ref(),
-                    std::time::Duration::from_secs(65)
-                )?,
-                "The service adapter did not respond within 65 seconds"
-            );
-            let mut line = String::new();
-            ensure!(
-                worker
-                    .stdout
-                    .by_ref()
-                    .take(8 * 1024 * 1024)
-                    .read_line(&mut line)?
-                    > 0,
-                "The service adapter stopped; check its dependencies and credentials"
-            );
+            let line = worker.read_line(Duration::from_secs(65))?;
             let response: Value =
                 serde_json::from_str(&line).context("Invalid adapter response")?;
             if let Some(error) = response["error"].as_str() {
@@ -204,6 +230,19 @@ fn sanitize_covers(tracks: &mut [Track]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn adapter_reads_buffered_responses_and_times_out_on_partial_lines() {
+        let mut worker = Worker::spawn(
+            Command::new("sh").args(["-c", r"printf 'one\ntwo\npartial'; read -r line"]),
+        )
+        .unwrap();
+        assert_eq!(worker.read_line(Duration::from_secs(2)).unwrap(), "one\n");
+        assert_eq!(worker.read_line(Duration::from_secs(2)).unwrap(), "two\n");
+        let error = worker.read_line(Duration::from_millis(100)).unwrap_err();
+        assert!(error.to_string().contains("did not respond"));
+    }
 
     #[test]
     fn helpers_are_found_beside_the_player_with_explicit_overrides_and_path_fallback() {
