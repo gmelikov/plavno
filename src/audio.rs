@@ -364,6 +364,7 @@ struct HttpReader {
     http: ureq::Agent,
     cooldown: HttpCooldown,
     url: String,
+    loopback_http: bool,
     fallbacks: VecDeque<String>,
     headers: Vec<(String, String)>,
     chunk: io::Cursor<Vec<u8>>,
@@ -380,6 +381,8 @@ impl HttpReader {
             http: http_agent(false),
             cooldown: HttpCooldown::audio(&url),
             fallbacks: crate::backend::web::youtube_fallbacks(&url).into(),
+            loopback_http: url::Url::parse(&url)
+                .is_ok_and(|url| crate::stream::loopback_http(&url)),
             headers: Vec::new(),
             url,
             chunk: io::Cursor::new(Vec::new()),
@@ -464,6 +467,9 @@ impl HttpReader {
                 .http
                 .get(&self.url)
                 .header("Range", &format!("bytes={}-{end}", self.downloaded));
+            if self.loopback_http {
+                request = request.config().https_only(false).max_redirects(0).build();
+            }
             for (name, value) in &self.headers {
                 request = request.header(name, value);
             }
@@ -560,6 +566,8 @@ impl Read for HttpReader {
                 {
                     if let Some(next) = self.fallbacks.pop_front() {
                         self.cooldown = HttpCooldown::audio(&next);
+                        self.loopback_http = url::Url::parse(&next)
+                            .is_ok_and(|url| crate::stream::loopback_http(&url));
                         self.url = next;
                         self.total = None;
                     } else {

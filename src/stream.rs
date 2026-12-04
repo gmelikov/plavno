@@ -112,14 +112,14 @@ fn conversion_failure(stderr: &str) -> Failure {
     }
 }
 
+pub(crate) fn loopback_http(url: &url::Url) -> bool {
+    url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
 fn playlist(url: &str) -> Result<String> {
     let parsed = url::Url::parse(url).context("Invalid stream URL")?;
     ensure!(
-        parsed.scheme() == "https"
-            || parsed.scheme() == "http"
-                && parsed
-                    .host_str()
-                    .is_some_and(|host| matches!(host, "127.0.0.1" | "localhost" | "[::1]")),
+        parsed.scheme() == "https" || loopback_http(&parsed),
         "Insecure stream URL"
     );
     ensure!(!url.contains(['\n', '\r', '\0']), "Invalid stream URL");
