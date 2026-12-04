@@ -4,6 +4,8 @@ use std::{
     fmt,
     io::{self, BufRead, Read, Write},
     process::{Command, Stdio},
+    sync::{OnceLock, mpsc},
+    time::Duration,
 };
 
 const ERROR_PREFIX: &str = "PLAVNO_STREAM_ERROR=";
@@ -39,10 +41,25 @@ impl fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 fn read_diagnostics(mut reader: impl Read) -> String {
-    let mut bytes = Vec::new();
-    let _ = reader.by_ref().take(64 * 1024).read_to_end(&mut bytes);
-    let _ = io::copy(&mut reader, &mut io::sink());
-    String::from_utf8_lossy(&bytes).into_owned()
+    const LIMIT: usize = 64 * 1024;
+    let mut tail = Vec::new();
+    let mut chunk = [0u8; 8 * 1024];
+    while let Ok(count) = reader.read(&mut chunk) {
+        if count == 0 {
+            break;
+        }
+        if count >= LIMIT {
+            tail.clear();
+            tail.extend_from_slice(&chunk[count - LIMIT..count]);
+        } else {
+            let overflow = (tail.len() + count).saturating_sub(LIMIT);
+            if overflow > 0 {
+                tail.drain(..overflow);
+            }
+            tail.extend_from_slice(&chunk[..count]);
+        }
+    }
+    String::from_utf8_lossy(&tail).into_owned()
 }
 
 pub fn read_failure(reader: impl Read) -> Option<Failure> {
@@ -56,8 +73,10 @@ pub fn read_failure(reader: impl Read) -> Option<Failure> {
 }
 
 fn conversion_failure(stderr: &str) -> Failure {
-    let status =
-        regex_lite::Regex::new(r"(?i)(?:HTTP error |server returned )([45][0-9]{2})").unwrap();
+    static STATUS: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let status = STATUS.get_or_init(|| {
+        regex_lite::Regex::new(r"(?i)(?:HTTP error |server returned )([45][0-9]{2})").unwrap()
+    });
     if let Some(code) = status.captures(stderr).and_then(|c| c[1].parse().ok()) {
         return Failure::Http(code);
     }
@@ -163,15 +182,24 @@ fn convert() -> Result<()> {
         .stdout(Stdio::inherit())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| Failure::MissingFfmpeg)?;
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Failure::MissingFfmpeg
+            } else {
+                Failure::Failed
+            }
+        })?;
     let stderr = child.stderr.take().unwrap();
     let diagnostics = std::thread::spawn(move || conversion_failure(&read_diagnostics(stderr)));
     let mut stdin = child.stdin.take().unwrap();
     let download = if direct {
         let url = url.to_owned();
-        Some(std::thread::spawn(move || {
-            io::copy(&mut crate::audio::http_stream(url, headers), &mut stdin)
-        }))
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let result = io::copy(&mut crate::audio::http_stream(url, headers), &mut stdin);
+            let _ = tx.send(result);
+        });
+        Some(rx)
     } else {
         if let Err(error) = stdin.write_all(list.as_bytes()) {
             let _ = child.kill();
@@ -184,18 +212,27 @@ fn convert() -> Result<()> {
     };
     let status = child.wait()?;
     let failure = diagnostics.join().unwrap_or(Failure::Failed);
-    if let Some(download) = download
-        && let Err(error) = download
-            .join()
-            .unwrap_or_else(|_| Err(io::Error::other("Audio downloader stopped")))
-        && error.kind() != io::ErrorKind::BrokenPipe
-    {
-        return Err(error
-            .get_ref()
-            .and_then(|e| e.downcast_ref::<Failure>())
-            .copied()
-            .unwrap_or(Failure::Failed)
-            .into());
+    if let Some(download) = download {
+        let result = if status.success() {
+            download
+                .recv()
+                .unwrap_or_else(|_| Err(io::Error::other("Audio downloader stopped")))
+        } else {
+            match download.recv_timeout(Duration::from_millis(200)) {
+                Ok(result) => result,
+                Err(_) => return Err(failure.into()),
+            }
+        };
+        if let Err(error) = result
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<Failure>())
+                .copied()
+                .unwrap_or(Failure::Failed)
+                .into());
+        }
     }
     if !status.success() {
         return Err(failure.into());
@@ -249,6 +286,13 @@ mod tests {
         );
         assert!(read_failure(b"PLAVNO_STREAM_ERROR={\"http\":200}".as_slice()).is_none());
         assert!(read_failure(b"PLAVNO_STREAM_ERROR=\"secret-token\"".as_slice()).is_none());
+
+        let mut noisy = vec![b'w'; 80 * 1024];
+        noisy.extend_from_slice(b"\nPLAVNO_STREAM_ERROR={\"http\":429}\n");
+        assert_eq!(
+            read_failure(noisy.as_slice()).unwrap().to_string(),
+            "Audio CDN returned HTTP 429"
+        );
     }
 
     #[test]

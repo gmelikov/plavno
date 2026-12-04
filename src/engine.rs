@@ -1146,6 +1146,19 @@ impl Engine {
                 self.cache.insert(track.cache_key(), buffer);
                 self.trim_cache();
             }
+            Event::Cached(_, _, _, buffer) => {
+                let retained = self
+                    .cache
+                    .values()
+                    .any(|cached| Arc::ptr_eq(cached, &buffer))
+                    || self
+                        .current
+                        .as_ref()
+                        .is_some_and(|playing| Arc::ptr_eq(&playing.buffer, &buffer));
+                if !retained {
+                    buffer.cancel();
+                }
+            }
             Event::Warmed(epoch, track, cancel, result) if epoch == self.epoch => {
                 let key = track.cache_key();
                 if self

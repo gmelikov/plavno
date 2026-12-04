@@ -111,6 +111,7 @@ impl Meter {
         let mut bass_energy = 0.0;
         let mut peak = 0.0f32;
         for &sample in samples {
+            let sample = if sample.is_finite() { sample } else { 0.0 };
             energy += sample * sample;
             peak = peak.max(sample.abs());
             let low = &mut self.low[self.channel];
@@ -357,6 +358,7 @@ impl Read for StreamReader {
 
 const HTTP_CHUNK: usize = 256 * 1024;
 const HTTP_SEEK_CHUNK: usize = 16 * 1024;
+const MAX_TRACK_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 
 struct HttpReader {
     http: ureq::Agent,
@@ -429,18 +431,17 @@ impl HttpReader {
         if bytes.is_empty() {
             return Ok(0);
         }
-        if self.chunk.position() as usize == self.chunk.get_ref().len() {
+        if self.chunk.position() as usize >= self.chunk.get_ref().len() {
             if self.total.is_some_and(|total| self.downloaded >= total) {
                 return Ok(0);
             }
-            let mut request = self.http.get(&self.url).header(
-                "Range",
-                &format!(
-                    "bytes={}-{}",
-                    self.downloaded,
-                    self.downloaded + self.next_chunk_size as u64 - 1
-                ),
-            );
+            let end = self
+                .downloaded
+                .saturating_add(self.next_chunk_size.saturating_sub(1) as u64);
+            let mut request = self
+                .http
+                .get(&self.url)
+                .header("Range", &format!("bytes={}-{end}", self.downloaded));
             for (name, value) in &self.headers {
                 request = request.header(name, value);
             }
@@ -591,6 +592,9 @@ struct CacheState {
     chunks: Mutex<BTreeMap<u64, Arc<[u8]>>>,
     // Writers hold the chunks lock while updating the total.
     buffered_bytes: AtomicU64,
+    max_bytes: u64,
+    reader_offset: AtomicU64,
+    evicted_prefix: AtomicBool,
     reader: Mutex<CacheInputReader>,
     cancelled: AtomicBool,
     started: AtomicBool,
@@ -616,6 +620,9 @@ struct PipeProgress {
 impl CacheState {
     fn length(&self) -> Option<u64> {
         self.stream.as_ref().map_or(Some(self.len), |stream| {
+            if self.evicted_prefix.load(Ordering::Relaxed) {
+                return None;
+            }
             let progress = stream.progress.lock().unwrap();
             progress.done.then_some(progress.len)
         })
@@ -630,15 +637,53 @@ impl CacheState {
             ));
         }
         let chunk: Arc<[u8]> = bytes.into();
+        let mut buffered = self.buffered_bytes.load(Ordering::Relaxed);
+        if self.stream.is_none() {
+            while buffered.saturating_add(chunk.len() as u64) > self.max_bytes && !chunks.is_empty()
+            {
+                let first = *chunks.keys().next().unwrap();
+                let last = *chunks.keys().next_back().unwrap();
+                let evict = if offset.abs_diff(first) >= offset.abs_diff(last) {
+                    first
+                } else {
+                    last
+                };
+                if evict == offset {
+                    break;
+                }
+                if let Some(removed) = chunks.remove(&evict) {
+                    buffered = buffered.saturating_sub(removed.len() as u64);
+                }
+            }
+        }
         let replaced = chunks
             .insert(offset, chunk.clone())
             .map_or(0, |old| old.len());
-        let buffered = self.buffered_bytes.load(Ordering::Relaxed);
         self.buffered_bytes.store(
-            buffered - replaced as u64 + chunk.len() as u64,
+            buffered.saturating_sub(replaced as u64) + chunk.len() as u64,
             Ordering::Relaxed,
         );
         Ok(chunk)
+    }
+
+    fn evict_consumed_pipe_chunks(&self, needed: u64) -> bool {
+        let mut chunks = self.chunks.lock().unwrap();
+        let mut buffered = self.buffered_bytes.load(Ordering::Relaxed);
+        let read_pos = self.reader_offset.load(Ordering::Relaxed);
+        while buffered.saturating_add(needed) > self.max_bytes {
+            let Some((&start, chunk)) = chunks.iter().next() else {
+                break;
+            };
+            if start.saturating_add(chunk.len() as u64) > read_pos {
+                break;
+            }
+            if let Some(removed) = chunks.remove(&start) {
+                buffered = buffered.saturating_sub(removed.len() as u64);
+                self.evicted_prefix.store(true, Ordering::Relaxed);
+            }
+        }
+        self.buffered_bytes.store(buffered, Ordering::Relaxed);
+        buffered.saturating_add(needed) <= self.max_bytes || chunks.is_empty()
     }
 }
 
@@ -689,11 +734,14 @@ impl CachedAudio {
     pub fn cancel(&self) {
         self.state.cancelled.store(true, Ordering::Relaxed);
         if let Some(stream) = &self.state.stream {
-            let mut child = stream.child.lock().unwrap();
-            // Helpers and their converters share a private process group.
-            if child.try_wait().is_ok_and(|status| status.is_none()) {
-                child.terminate();
+            {
+                let mut child = stream.child.lock().unwrap();
+                // Helpers and their converters share a private process group.
+                if child.try_wait().is_ok_and(|status| status.is_none()) {
+                    child.terminate();
+                }
             }
+            let _progress = stream.progress.lock().unwrap();
             stream.changed.notify_all();
         }
         // A request already in flight may finish, but cannot repopulate the cache.
@@ -714,13 +762,15 @@ impl CachedAudio {
             .name("download".into())
             .spawn(move || {
                 let mut offset = 0;
-                while offset < state.len {
+                while offset < state.len
+                    && state.buffered_bytes.load(Ordering::Relaxed) < state.max_bytes
+                {
                     while state.waiting.load(Ordering::Relaxed) > 0
                         && !state.cancelled.load(Ordering::Relaxed)
                     {
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    match cache_chunk(&state, offset, HTTP_CHUNK, false) {
+                    match cache_chunk(&state, offset, HTTP_CHUNK, false, None) {
                         Ok((start, chunk)) => offset = start + chunk.len() as u64,
                         Err(_) => break,
                     }
@@ -760,13 +810,19 @@ impl Drop for ReadPriority<'_> {
     }
 }
 
+fn is_cancelled(state: &CacheState, cancelled: Option<&AtomicBool>) -> bool {
+    state.cancelled.load(Ordering::Relaxed)
+        || cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
 fn cache_chunk(
     state: &CacheState,
     offset: u64,
     limit: usize,
     foreground: bool,
+    cancelled: Option<&AtomicBool>,
 ) -> io::Result<(u64, Arc<[u8]>)> {
-    if state.cancelled.load(Ordering::Relaxed) {
+    if is_cancelled(state, cancelled) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "Loading cancelled",
@@ -778,7 +834,7 @@ fn cache_chunk(
     if let Some(stream) = &state.stream {
         let mut progress = stream.progress.lock().unwrap();
         loop {
-            if state.cancelled.load(Ordering::Relaxed) {
+            if is_cancelled(state, cancelled) {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "Loading cancelled",
@@ -786,6 +842,11 @@ fn cache_chunk(
             }
             if let Some(chunk) = cached_chunk(state, offset) {
                 return Ok(chunk);
+            }
+            if offset < progress.len {
+                return Err(io::Error::other(
+                    "Audio stream position was evicted from cache",
+                ));
             }
             if progress.done {
                 if progress.failed {
@@ -797,7 +858,7 @@ fn cache_chunk(
             }
             progress = stream
                 .changed
-                .wait_timeout(progress, Duration::from_millis(250))
+                .wait_timeout(progress, Duration::from_millis(50))
                 .unwrap()
                 .0;
         }
@@ -807,7 +868,7 @@ fn cache_chunk(
         ReadPriority(&state.waiting)
     });
     let mut reader = state.reader.lock().unwrap();
-    if state.cancelled.load(Ordering::Relaxed) {
+    if is_cancelled(state, cancelled) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "Loading cancelled",
@@ -832,6 +893,7 @@ fn cache_chunk(
 struct CacheReader {
     audio: Arc<CachedAudio>,
     position: u64,
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl Read for CacheReader {
@@ -840,11 +902,25 @@ impl Read for CacheReader {
         if bytes.is_empty() || state.stream.is_none() && self.position >= state.len {
             return Ok(0);
         }
-        let (offset, chunk) = cache_chunk(state, self.position, bytes.len().min(HTTP_CHUNK), true)?;
+        let (offset, chunk) = cache_chunk(
+            state,
+            self.position,
+            bytes.len().min(HTTP_CHUNK),
+            true,
+            self.cancelled.as_deref(),
+        )?;
         let start = (self.position - offset) as usize;
         let count = bytes.len().min(chunk.len() - start);
         bytes[..count].copy_from_slice(&chunk[start..start + count]);
         self.position += count as u64;
+        state.reader_offset.store(self.position, Ordering::Relaxed);
+        if let Some(stream) = &state.stream
+            && state.buffered_bytes.load(Ordering::Relaxed)
+                >= state.max_bytes.saturating_sub(64 * 1024)
+        {
+            let _progress = stream.progress.lock().unwrap();
+            stream.changed.notify_all();
+        }
         Ok(count)
     }
 }
@@ -893,7 +969,7 @@ pub fn cache_input(input: Input) -> Result<Arc<CachedAudio>> {
         })();
         drop(stdin);
         if let Err(error) = send {
-            let _ = child.kill();
+            child.terminate();
             let _ = child.wait();
             return Err(error);
         }
@@ -901,6 +977,9 @@ pub fn cache_input(input: Input) -> Result<Arc<CachedAudio>> {
             state: Arc::new(CacheState {
                 chunks: Mutex::new(BTreeMap::new()),
                 buffered_bytes: AtomicU64::new(0),
+                max_bytes: MAX_TRACK_CACHE_BYTES,
+                reader_offset: AtomicU64::new(0),
+                evicted_prefix: AtomicBool::new(false),
                 reader: Mutex::new(CacheInputReader::Pipe),
                 cancelled: AtomicBool::new(false),
                 started: AtomicBool::new(true),
@@ -930,6 +1009,15 @@ pub fn cache_input(input: Input) -> Result<Arc<CachedAudio>> {
                         Ok(count) => {
                             bytes.truncate(count);
                             let mut progress = stream.progress.lock().unwrap();
+                            while !state.evict_consumed_pipe_chunks(count as u64)
+                                && !state.cancelled.load(Ordering::Relaxed)
+                            {
+                                progress = stream
+                                    .changed
+                                    .wait_timeout(progress, Duration::from_millis(50))
+                                    .unwrap()
+                                    .0;
+                            }
                             if state.store_chunk(offset, bytes).is_err() {
                                 break;
                             }
@@ -944,6 +1032,9 @@ pub fn cache_input(input: Input) -> Result<Arc<CachedAudio>> {
                     }
                 }
                 drop(stdout);
+                if failed || state.cancelled.load(Ordering::Relaxed) {
+                    stream.child.lock().unwrap().terminate();
+                }
                 let status = loop {
                     match stream.child.lock().unwrap().try_wait() {
                         Ok(Some(status)) => break Ok(status),
@@ -999,7 +1090,8 @@ pub fn cache_input(input: Input) -> Result<Arc<CachedAudio>> {
                 .read_exact(&mut [0u8; 1])
                 .context("Failed to open the audio stream")?;
             let len = reader.total.context("Unknown audio stream length")?;
-            let first = std::mem::take(reader.chunk.get_mut());
+            let first =
+                std::mem::replace(&mut reader.chunk, io::Cursor::new(Vec::new())).into_inner();
             (
                 CacheInputReader::Http(Box::new(reader)),
                 hint.into(),
@@ -1029,7 +1121,8 @@ pub fn cache_input(input: Input) -> Result<Arc<CachedAudio>> {
                 .context("Unknown audio stream length")?
                 .checked_sub(skip)
                 .context("Invalid stream header length")?;
-            let first = std::mem::take(reader.chunk.get_mut());
+            let first =
+                std::mem::replace(&mut reader.chunk, io::Cursor::new(Vec::new())).into_inner();
             (
                 CacheInputReader::Http(Box::new(reader)),
                 hint.into(),
@@ -1050,6 +1143,9 @@ pub fn cache_input(input: Input) -> Result<Arc<CachedAudio>> {
         state: Arc::new(CacheState {
             chunks: Mutex::new(chunks),
             buffered_bytes: AtomicU64::new(buffered_bytes),
+            max_bytes: MAX_TRACK_CACHE_BYTES,
+            reader_offset: AtomicU64::new(0),
+            evicted_prefix: AtomicBool::new(false),
             reader: Mutex::new(reader),
             len,
             cancelled: AtomicBool::new(false),
@@ -1170,6 +1266,7 @@ fn prepare_segment(
     let reader: Box<dyn ReadSeek> = Box::new(CacheReader {
         audio: cache.clone(),
         position: 0,
+        cancelled: Some(cancelled.clone()),
     });
     let byte_len = cache.state.length();
     let reader = BufReader::with_capacity(
@@ -1198,8 +1295,13 @@ fn prepare_segment(
     })?;
     let channels = decoder.channels();
     let sample_rate = decoder.sample_rate();
-    let duration = decoder.total_duration().map(|d| d.as_secs_f64());
-    let position = duration.map_or(position, |d| position.min(Duration::from_secs_f64(d)));
+    anyhow::ensure!(
+        (1..=32).contains(&channels) && (1..=768_000).contains(&sample_rate),
+        "Unsupported audio stream format"
+    );
+    let total_duration = decoder.total_duration();
+    let duration = total_duration.map(|d| d.as_secs_f64());
+    let position = total_duration.map_or(position, |d| position.min(d));
     let grain = Duration::from_millis(400);
     let start = if scrub == Some(true) {
         position.saturating_sub(grain)
@@ -1214,7 +1316,8 @@ fn prepare_segment(
     }
     let samples = scrub.map_or(BLOCK_SAMPLES, |reverse| {
         let length = if reverse { position - start } else { grain };
-        (length.as_secs_f64() * f64::from(sample_rate)).round() as usize * usize::from(channels)
+        ((length.as_secs_f64() * f64::from(sample_rate)).round() as usize)
+            .saturating_mul(usize::from(channels))
     });
     let mut first: Vec<f32> = if at_end {
         Vec::new()
@@ -1581,6 +1684,7 @@ mod tests {
         let mut reader = CacheReader {
             audio: buffer,
             position: 0,
+            cancelled: None,
         };
         let mut cached = [0; 6];
         reader.read_exact(&mut cached).unwrap();
@@ -1707,6 +1811,7 @@ mod tests {
         let mut reader = CacheReader {
             audio: buffer.clone(),
             position: 0,
+            cancelled: None,
         };
         let mut bytes = vec![];
         reader.read_to_end(&mut bytes).unwrap();
@@ -1741,6 +1846,7 @@ mod tests {
         let mut reader = CacheReader {
             audio: buffer.clone(),
             position: 0,
+            cancelled: None,
         };
         let mut first = [0; 6];
         reader.read_exact(&mut first).unwrap();
@@ -1781,6 +1887,7 @@ mod tests {
         let mut reader = CacheReader {
             audio: buffer.clone(),
             position: 0,
+            cancelled: None,
         };
         reader.seek(SeekFrom::Start(257)).unwrap();
         let mut bytes = [0; 37];
@@ -2152,6 +2259,7 @@ mod tests {
                 let mut reader = CacheReader {
                     audio: cache.clone(),
                     position: 0,
+                    cancelled: None,
                 };
                 let mut actual = Vec::new();
                 reader.read_to_end(&mut actual).unwrap();
@@ -2200,6 +2308,7 @@ mod tests {
             let mut reader = CacheReader {
                 audio: buffer.clone(),
                 position: 0,
+                cancelled: None,
             };
             let offset = (HTTP_CHUNK * 2 + 19) as u64;
             reader.seek(SeekFrom::Start(offset)).unwrap();
@@ -2231,6 +2340,7 @@ mod tests {
             let mut replay = CacheReader {
                 audio: buffer,
                 position: 17,
+                cancelled: None,
             };
             replay.read_exact(&mut chunk).unwrap();
             assert_eq!(chunk, bytes[17..49]);
@@ -2257,6 +2367,7 @@ mod tests {
         let mut reader = CacheReader {
             audio: cache.clone(),
             position: 17,
+            cancelled: None,
         };
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -2636,5 +2747,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn meter_ignores_non_finite_samples_without_poisoning_state() {
+        let mut meter = Meter::new(2, 44_100);
+        let _ = meter.analyze(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5]);
+        let levels = Levels::unpack(meter.analyze(&[0.5; BLOCK_SAMPLES]));
+        assert!(levels.rms > 0.4);
+        assert!(levels.peak >= 0.49);
+    }
+
+    #[test]
+    fn cache_state_bounds_seekable_chunks_to_max_bytes() {
+        let state = CacheState {
+            chunks: Mutex::new(BTreeMap::new()),
+            buffered_bytes: AtomicU64::new(0),
+            max_bytes: 16,
+            reader_offset: AtomicU64::new(0),
+            evicted_prefix: AtomicBool::new(false),
+            reader: Mutex::new(CacheInputReader::Pipe),
+            cancelled: AtomicBool::new(false),
+            started: AtomicBool::new(false),
+            waiting: AtomicUsize::new(0),
+            len: 32,
+            stream: None,
+        };
+        state.store_chunk(0, vec![1; 8]).unwrap();
+        state.store_chunk(8, vec![2; 8]).unwrap();
+        assert_eq!(state.buffered_bytes.load(Ordering::Relaxed), 16);
+        state.store_chunk(16, vec![3; 8]).unwrap();
+        assert_eq!(state.buffered_bytes.load(Ordering::Relaxed), 16);
+        assert!(cached_chunk(&state, 0).is_none());
+        assert!(cached_chunk(&state, 8).is_some());
+        assert!(cached_chunk(&state, 16).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn per_operation_cancel_unblocks_waiting_pipe_reader_without_cancelling_buffer() {
+        let buffer = cache_input(Input::Pipe {
+            program: "sh".into(),
+            args: vec!["-c".into(), "sleep 5".into()],
+            request: serde_json::json!({}),
+            quality: "Test".into(),
+        })
+        .unwrap();
+        let op_cancel = Arc::new(AtomicBool::new(false));
+        let reader_cancel = op_cancel.clone();
+        let reader_buf = buffer.clone();
+        let worker = std::thread::spawn(move || {
+            let mut reader = CacheReader {
+                audio: reader_buf,
+                position: 0,
+                cancelled: Some(reader_cancel),
+            };
+            let mut byte = [0u8; 1];
+            reader.read(&mut byte)
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        op_cancel.store(true, Ordering::Relaxed);
+        let error = worker.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(!buffer.state.cancelled.load(Ordering::Relaxed));
+        buffer.cancel();
     }
 }
