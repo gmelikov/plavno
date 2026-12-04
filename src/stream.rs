@@ -15,6 +15,7 @@ const ERROR_PREFIX: &str = "PLAVNO_STREAM_ERROR=";
 pub enum Failure {
     MissingFfmpeg,
     Http(u16),
+    RateLimited(u64),
     Timeout,
     Connection,
     Tls,
@@ -27,6 +28,9 @@ impl fmt::Display for Failure {
         match self {
             Self::MissingFfmpeg => f.write_str("ffmpeg not found; install it or set PLAVNO_FFMPEG"),
             Self::Http(status) => write!(f, "Audio CDN returned HTTP {status}"),
+            Self::RateLimited(wait) => {
+                write!(f, "Audio CDN rate limit (HTTP 429); retry in {wait}s")
+            }
             Self::Timeout => f.write_str("Audio download timed out"),
             Self::Connection => f.write_str("Audio CDN connection failed"),
             Self::Tls => f.write_str("Audio download failed: TLS connection error"),
@@ -67,6 +71,7 @@ pub fn read_failure(reader: impl Read) -> Option<Failure> {
         let failure: Failure = serde_json::from_str(line.strip_prefix(ERROR_PREFIX)?).ok()?;
         match failure {
             Failure::Http(status) if !(400..600).contains(&status) => None,
+            Failure::RateLimited(wait) if wait > 86_400 => None,
             _ => Some(failure),
         }
     })
@@ -145,6 +150,12 @@ fn convert() -> Result<()> {
     let url = request["url"].as_str().context("Missing stream URL")?;
     let list = playlist(url)?;
     let direct = request["direct"].as_bool() == Some(true);
+    let cooldown = crate::backend::rate_limit::HttpCooldown::audio(url);
+    if !direct {
+        cooldown
+            .guard()
+            .map_err(|limit| Failure::RateLimited(limit.remaining_seconds()))?;
+    }
     let headers: Vec<(String, String)> = if request["headers"].is_null() {
         Vec::new()
     } else {
@@ -211,7 +222,10 @@ fn convert() -> Result<()> {
         None
     };
     let status = child.wait()?;
-    let failure = diagnostics.join().unwrap_or(Failure::Failed);
+    let mut failure = diagnostics.join().unwrap_or(Failure::Failed);
+    if !direct && !status.success() && matches!(failure, Failure::Http(429)) {
+        failure = Failure::RateLimited(cooldown.record(None).remaining_seconds());
+    }
     if let Some(download) = download {
         let result = if status.success() {
             download

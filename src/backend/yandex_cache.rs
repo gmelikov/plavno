@@ -1,14 +1,13 @@
-use super::{RateLimited, yandex::FileDownload};
+use super::{
+    RateLimited,
+    rate_limit::{lock_file, retry_after},
+    yandex::FileDownload,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap,
-    fs::File,
-    path::{Path, PathBuf},
-    time::Duration,
-};
-use time::{OffsetDateTime, format_description::well_known::Rfc2822};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
+use time::OffsetDateTime;
 
 const TTL: u64 = 300;
 const MAX_ENTRIES: usize = 64;
@@ -90,20 +89,8 @@ impl Cache {
         }
     }
 
-    fn lock(path: &Path) -> std::io::Result<File> {
-        let parent = path.parent().unwrap();
-        plavno_platform::private_directory(parent)?;
-        let lock = plavno_platform::private_options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path.with_extension("lock"))?;
-        lock.lock()?;
-        Ok(lock)
-    }
-
     fn update<T>(&mut self, change: impl FnOnce(&mut State) -> T) -> T {
-        let lock = self.path.as_ref().and_then(|path| Self::lock(path).ok());
+        let lock = self.path.as_deref().and_then(|path| lock_file(path).ok());
         if lock.is_some()
             && let Some(mut state) = self.path.as_ref().and_then(|path| Self::read(path))
         {
@@ -195,13 +182,7 @@ impl Cache {
     }
 
     fn throttle(&mut self, header: Option<&str>, now: u64, cdn: bool) -> RateLimited {
-        let explicit = header.and_then(|header| {
-            header.trim().parse::<u64>().ok().or_else(|| {
-                OffsetDateTime::parse(header.trim(), &Rfc2822)
-                    .ok()
-                    .map(|date| (date.unix_timestamp().max(0) as u64).saturating_sub(now))
-            })
-        });
+        let explicit = retry_after(header, now);
         let wait = self.update(|state| {
             let fallback = (60u64 << state.failures.min(4)).min(900);
             let wait = explicit.unwrap_or(fallback).max(1);

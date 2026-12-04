@@ -10,6 +10,7 @@ struct Slot {
     queue: VecDeque<Track>,
     started: bool,
     failed: bool,
+    cooldown: Option<super::RateLimited>,
 }
 
 pub struct Multi {
@@ -60,6 +61,7 @@ impl Multi {
                     queue: VecDeque::new(),
                     started: false,
                     failed: false,
+                    cooldown: None,
                 })
                 .collect(),
             services,
@@ -95,12 +97,21 @@ impl Multi {
         let mut batch_ids = HashSet::new();
         let mut exhausted = HashSet::new();
         let mut last_error = None;
+        let mut last_limit = None;
         while tracks.len() < 6 {
             let available: Vec<_> = self
                 .slots
                 .iter()
                 .enumerate()
-                .filter(|(i, s)| !s.failed && !exhausted.contains(i))
+                .filter(|(i, slot)| {
+                    if let Some(limit) = &slot.cooldown
+                        && limit.active()
+                    {
+                        last_limit = Some(limit.clone());
+                        return false;
+                    }
+                    !slot.failed && !exhausted.contains(i)
+                })
                 .map(|(i, _)| i)
                 .collect();
             if available.is_empty() {
@@ -121,9 +132,9 @@ impl Multi {
                 } else {
                     slot.backend.start()
                 };
-                slot.started = true;
                 match result {
                     Ok(mut batch) => {
+                        slot.started = true;
                         Self::tag(key, &mut batch);
                         batch.retain(|t| {
                             !batch_ids.contains(&t.cache_key())
@@ -140,6 +151,12 @@ impl Multi {
                         slot.queue.extend(batch);
                     }
                     Err(error) => {
+                        if let Some(limit) = error.downcast_ref::<super::RateLimited>() {
+                            slot.cooldown = Some(limit.clone());
+                            last_limit = Some(limit.clone());
+                            exhausted.insert(index);
+                            continue;
+                        }
                         slot.failed = true;
                         last_error = Some(format!("{}: {error}", slot.backend.name()));
                         continue;
@@ -157,10 +174,13 @@ impl Multi {
                 exhausted.insert(index);
             }
         }
-        if tracks.is_empty()
-            && let Some(error) = last_error
-        {
-            anyhow::bail!("No wave is available: {error}");
+        if tracks.is_empty() {
+            if let Some(limit) = last_limit {
+                return Err(limit.into());
+            }
+            if let Some(error) = last_error {
+                anyhow::bail!("No wave is available: {error}");
+            }
         }
         Ok(tracks)
     }

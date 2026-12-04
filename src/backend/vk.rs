@@ -1,4 +1,7 @@
-use super::{Backend, Feedback, Input, PlaybackMode, Track, WaveStyle, web};
+use super::{
+    Backend, Feedback, Input, PlaybackMode, Track, WaveStyle, rate_limit::HttpCooldown, web,
+    yandex::http_agent,
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -12,6 +15,7 @@ pub struct Vk {
     profile: PathBuf,
     config: Option<Value>,
     http: ureq::Agent,
+    cooldown: HttpCooldown,
     cookies: web::Cookies,
     api: String,
     site: String,
@@ -44,7 +48,8 @@ impl Vk {
         Self {
             profile,
             config: None,
-            http: super::yandex_http(),
+            http: http_agent(false),
+            cooldown: HttpCooldown::new("VK Music"),
             cookies: web::Cookies::default(),
             api: "https://web.api.vk.ru/method/".into(),
             site: "https://vk.ru".into(),
@@ -104,6 +109,12 @@ impl Vk {
                 "Configure VK browser cookies or an audio-capable token"
             );
         }
+        let account = if self.user > 0 {
+            format!("user:{}", self.user)
+        } else {
+            format!("token:{}", config["token"].as_str().unwrap_or_default())
+        };
+        self.cooldown.bind(&self.profile, &account);
         self.config = Some(config);
         Ok(())
     }
@@ -249,6 +260,7 @@ impl Vk {
         )
     }
     fn request(&self, address: &str, fields: &[(&str, String)]) -> Result<String> {
+        self.cooldown.guard()?;
         let request = self
             .http
             .post(address)
@@ -258,13 +270,23 @@ impl Vk {
             .header("Referer", format!("{}/audio", self.site));
         let mut response = request
             .send_form(fields.iter().map(|(key, value)| (*key, value.as_str())))
-            .map_err(|error| match error {
-                ureq::Error::StatusCode(code) => {
-                    anyhow::anyhow!("VK request failed (HTTP {code}); check connection and session")
-                }
-                _ => anyhow::anyhow!("VK request failed; check connection and session"),
-            })?;
+            .map_err(|_| anyhow::anyhow!("VK request failed; check connection and session"))?;
+        self.check_response(&response, "VK request failed; check connection and session")?;
         read_response(response.body_mut())
+    }
+
+    fn check_response(
+        &self,
+        response: &ureq::http::Response<ureq::Body>,
+        message: &str,
+    ) -> Result<()> {
+        self.cooldown.check(response)?;
+        ensure!(
+            response.status().is_success(),
+            "{message} (HTTP {})",
+            response.status().as_u16()
+        );
+        Ok(())
     }
     fn api(&mut self, method: &str, mut fields: Vec<(&str, String)>) -> Result<Value> {
         self.init()?;
@@ -306,6 +328,7 @@ impl Vk {
     }
 
     fn access_token(&mut self) -> Result<String> {
+        self.cooldown.guard()?;
         if !self.manual_token_rejected
             && let Some(token) = self
                 .config
@@ -331,9 +354,11 @@ impl Vk {
                 .header("User-Agent", &self.user_agent)
                 .call()
                 .map_err(|_| anyhow::anyhow!("Cannot refresh the VK browser session"))?;
+            self.check_response(&response, "Cannot refresh the VK browser session")?;
             std::io::copy(&mut response.body_mut().as_reader(), &mut std::io::sink())
                 .map_err(|_| anyhow::anyhow!("Cannot refresh the VK browser session"))?;
         }
+        self.cooldown.guard()?;
         let mut response = self
             .http
             .post(&address)
@@ -344,6 +369,10 @@ impl Vk {
             .map_err(|_| {
                 anyhow::anyhow!("Cannot authenticate VK library access; renew your VK session")
             })?;
+        self.check_response(
+            &response,
+            "Cannot authenticate VK library access; renew your VK session",
+        )?;
         let data: Value = serde_json::from_str(&read_response(response.body_mut())?)
             .map_err(|_| anyhow::anyhow!("Invalid VK authentication response"))?;
         let data = if data.is_array() {
@@ -577,6 +606,7 @@ impl Vk {
             return Ok(item.clone());
         }
         if !self.hashes.contains_key(id) {
+            self.cooldown.guard()?;
             let address = format!("{}/audio{id}", self.mobile);
             let mut response = self
                 .http
@@ -584,6 +614,7 @@ impl Vk {
                 .header("User-Agent", &self.user_agent)
                 .call()
                 .map_err(|_| anyhow::anyhow!("Cannot open VK audio page"))?;
+            self.check_response(&response, "Cannot open VK audio page")?;
             let html = read_response(response.body_mut())?;
             let pattern = regex_lite::Regex::new(r#"data-audio=(?:"([^"]*)"|'([^']*)')"#).unwrap();
             for capture in pattern.captures_iter(&html) {

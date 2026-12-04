@@ -36,13 +36,10 @@ struct FavoritesQueue {
 
 const FAVORITES_BATCH: usize = 32;
 
-pub fn http() -> ureq::Agent {
-    http_agent(true)
-}
-
-fn http_agent(status_errors: bool) -> ureq::Agent {
+pub(crate) fn http_agent(status_errors: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(status_errors)
+        .https_only(!cfg!(test))
         .timeout_connect(Some(Duration::from_secs(5)))
         .timeout_recv_response(Some(Duration::from_secs(10)))
         .timeout_recv_body(Some(Duration::from_secs(10)))
@@ -202,6 +199,7 @@ impl Yandex {
             checks.push(json!({"stage": stage, "ok": true, "quality": quality, "elapsed_ms": started.elapsed().as_millis()}));
             stage = "audio_cdn";
             started = Instant::now();
+            self.streams.guard_cdn(now())?;
             let host = url::Url::parse(&url)?
                 .host_str()
                 .unwrap_or_default()
@@ -476,8 +474,10 @@ impl Backend for Yandex {
             .as_str()
             .context("The response is missing the My Vibe session")?;
         ensure!(
-            id.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
             "Invalid session ID"
         );
         self.session = Some(id.into());
@@ -698,7 +698,7 @@ impl FileDownload {
             _ => bail!("The API returned an unsupported codec"),
         };
         ensure!(
-            self.url.starts_with("https://") || self.url.starts_with("http://"),
+            self.url.starts_with("https://") || (cfg!(test) && self.url.starts_with("http://")),
             "Invalid audio URL"
         );
         let aes128_key = match self.transport.as_str() {
@@ -795,6 +795,7 @@ fn parse_track(track: &Value, batch: &str) -> Result<Option<Track>> {
 }
 
 fn random_index(upper: usize, random: &mut impl Read) -> Result<usize> {
+    ensure!(upper > 0, "Invalid shuffle range");
     let bound = upper as u64;
     let limit = u64::MAX - u64::MAX % bound;
     loop {

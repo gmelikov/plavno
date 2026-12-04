@@ -1,4 +1,6 @@
-use super::{Backend, Feedback, Input, Track, web};
+use super::{
+    Backend, Feedback, Input, RateLimited, Track, rate_limit::HttpCooldown, web, yandex::http_agent,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -7,6 +9,7 @@ pub struct SoundCloud {
     profile: PathBuf,
     config: Option<Value>,
     http: ureq::Agent,
+    cooldown: HttpCooldown,
     api: String,
     site: String,
     client: String,
@@ -22,7 +25,8 @@ impl SoundCloud {
         Self {
             profile,
             config: None,
-            http: super::yandex_http(),
+            http: http_agent(false),
+            cooldown: HttpCooldown::new("SoundCloud"),
             api: "https://api-v2.soundcloud.com/".into(),
             site: "https://soundcloud.com/".into(),
             client: String::new(),
@@ -65,6 +69,8 @@ impl SoundCloud {
                         .find_map(|part| part.strip_prefix("oauth_token=").map(str::to_owned));
                 }
             }
+            self.cooldown
+                .bind(&self.profile, self.token.as_deref().unwrap_or("public"));
             self.config = Some(config);
         }
         if self.client.is_empty() {
@@ -74,11 +80,20 @@ impl SoundCloud {
     }
 
     fn page(&self, url: &str) -> Result<String> {
-        self.http
+        self.cooldown.guard()?;
+        let mut response = self
+            .http
             .get(url)
             .header("User-Agent", &self.user_agent)
             .call()
-            .map_err(|_| anyhow::anyhow!("SoundCloud page request failed"))?
+            .map_err(|_| anyhow::anyhow!("SoundCloud page request failed"))?;
+        self.cooldown.check(&response)?;
+        ensure!(
+            response.status().is_success(),
+            "SoundCloud page request failed (HTTP {})",
+            response.status().as_u16()
+        );
+        response
             .body_mut()
             .read_to_string()
             .map_err(|_| anyhow::anyhow!("Cannot read SoundCloud page"))
@@ -101,9 +116,12 @@ impl SoundCloud {
             {
                 continue;
             }
-            if let Ok(body) = self.page(url.as_str())
-                && let Some(value) = client.captures(&body)
-            {
+            let body = match self.page(url.as_str()) {
+                Ok(body) => body,
+                Err(error) if error.is::<RateLimited>() => return Err(error),
+                Err(_) => continue,
+            };
+            if let Some(value) = client.captures(&body) {
                 self.client = value[1].into();
                 return Ok(());
             }
@@ -116,7 +134,17 @@ impl SoundCloud {
     fn get(&mut self, address: &str, query: &[(&str, String)]) -> Result<Value> {
         self.init()?;
         for attempt in 0..2 {
+            self.cooldown.guard()?;
             let mut url = url::Url::parse(address).context("Invalid SoundCloud API URL")?;
+            let api = url::Url::parse(&self.api).context("Invalid SoundCloud API origin")?;
+            let trusted = url.origin() == api.origin()
+                || (url.scheme() == "https"
+                    && url.port().is_none()
+                    && url.host_str() == Some("api.soundcloud.com"));
+            ensure!(
+                trusted && (url.scheme() == "https" || cfg!(test)),
+                "Unexpected SoundCloud API origin"
+            );
             url.query_pairs_mut()
                 .append_pair("client_id", &self.client)
                 .extend_pairs(query.iter().map(|(k, v)| (*k, v)));
@@ -127,14 +155,18 @@ impl SoundCloud {
             if let Some(token) = &self.token {
                 request = request.header("Authorization", format!("OAuth {token}"));
             }
-            match request.call() {
-                Ok(mut response) => {
+            let mut response = request
+                .call()
+                .map_err(|_| anyhow::anyhow!("SoundCloud connection failed"))?;
+            self.cooldown.check(&response)?;
+            match response.status().as_u16() {
+                200..=299 => {
                     return response
                         .body_mut()
                         .read_json()
                         .map_err(|_| anyhow::anyhow!("Invalid SoundCloud API response"));
                 }
-                Err(ureq::Error::StatusCode(401 | 403))
+                401 | 403
                     if attempt == 0
                         && self
                             .config
@@ -143,10 +175,9 @@ impl SoundCloud {
                 {
                     self.refresh_client()?
                 }
-                Err(ureq::Error::StatusCode(status)) => anyhow::bail!(
+                status => anyhow::bail!(
                     "SoundCloud request failed (HTTP {status}); check session and client ID"
                 ),
-                Err(_) => anyhow::bail!("SoundCloud connection failed"),
             }
         }
         unreachable!()
@@ -172,7 +203,15 @@ impl SoundCloud {
         let resolved = self.get(&self.endpoint("resolve"), &[("url", station)])?;
         let station = resolved["id"]
             .as_str()
-            .filter(|id| id.starts_with("soundcloud:track-stations:"))
+            .filter(|id| {
+                id.strip_prefix("soundcloud:track-stations:")
+                    .is_some_and(|suffix| {
+                        !suffix.is_empty()
+                            && suffix
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+                    })
+            })
             .context("SoundCloud did not return a track station")?;
         let data = self.get(
             &self.endpoint(&format!("stations/{station}/tracks")),
@@ -281,41 +320,54 @@ impl Backend for SoundCloud {
             metadata(&info).is_some(),
             "SoundCloud track is blocked or only available as a preview"
         );
-        if info["downloadable"].as_bool() == Some(true)
+        let original = if info["downloadable"].as_bool() == Some(true)
             && info["has_downloads_left"].as_bool() == Some(true)
-            && let Ok(download) = self.get(
+        {
+            match self.get(
                 &self.endpoint(&format!("tracks/{}/download", track.id)),
                 &[],
-            )
-            && let Some(url) = download["redirectUri"].as_str()
-            && url.starts_with("https://")
-            && let Ok(response) = self.http.head(url).call()
-        {
-            let mime = response
-                .headers()
-                .get("content-type")
-                .and_then(|h| h.to_str().ok())
-                .unwrap_or_default()
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .trim();
-            let hint = match mime {
-                "audio/flac" | "audio/x-flac" => Some("flac"),
-                "audio/mpeg" | "audio/mp3" => Some("mp3"),
-                "audio/mp4" => Some("m4a"),
-                _ => None,
-            };
-            if let Some(hint) = hint {
-                return Ok(Input::Http {
-                    headers: Vec::new(),
-                    url: url.into(),
-                    aes128_key: None,
-                    hint,
-                    quality: "SoundCloud · original upload".into(),
-                });
+            ) {
+                Ok(download) => Some(download),
+                Err(error) if error.is::<RateLimited>() => return Err(error),
+                Err(_) => None,
             }
-            return web::transcode(url.into(), "SoundCloud · original upload".into());
+        } else {
+            None
+        };
+        if let Some(url) = original
+            .as_ref()
+            .and_then(|download| download["redirectUri"].as_str())
+            && url.starts_with("https://")
+            && let Ok(response) = http_agent(false).head(url).call()
+        {
+            self.cooldown.check(&response)?;
+            if response.status().is_success() {
+                let mime = response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or_default()
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
+                let hint = match mime {
+                    "audio/flac" | "audio/x-flac" => Some("flac"),
+                    "audio/mpeg" | "audio/mp3" => Some("mp3"),
+                    "audio/mp4" => Some("m4a"),
+                    _ => None,
+                };
+                if let Some(hint) = hint {
+                    return Ok(Input::Http {
+                        headers: Vec::new(),
+                        url: url.into(),
+                        aes128_key: None,
+                        hint,
+                        quality: "SoundCloud · original upload".into(),
+                    });
+                }
+                return web::transcode(url.into(), "SoundCloud · original upload".into());
+            }
         }
         let mut formats: Vec<_> = info["media"]["transcodings"]
             .as_array()
@@ -328,18 +380,10 @@ impl Backend for SoundCloud {
             let Some(endpoint) = format["url"].as_str() else {
                 continue;
             };
-            let endpoint_url = url::Url::parse(endpoint)?;
-            let host = endpoint_url.host_str().unwrap_or_default();
-            let api_host = url::Url::parse(&self.api)?
-                .host_str()
-                .unwrap_or_default()
-                .to_owned();
-            ensure!(
-                host == api_host || host.ends_with(".soundcloud.com"),
-                "Unexpected SoundCloud stream endpoint"
-            );
-            let Ok(resolved) = self.get(endpoint, &[]) else {
-                continue;
+            let resolved = match self.get(endpoint, &[]) {
+                Ok(resolved) => resolved,
+                Err(error) if error.is::<RateLimited>() => return Err(error),
+                Err(_) => continue,
             };
             let Some(url) = resolved["url"]
                 .as_str()
@@ -386,6 +430,38 @@ impl Backend for SoundCloud {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rate_limited_transcoding_stops_formats_and_survives_restart() {
+        let directory = std::env::temp_dir().join(format!(
+            "plavno-soundcloud-backoff-{}-{}",
+            std::process::id(),
+            super::super::yandex_cache::now()
+        ));
+        let profile = directory.join("soundcloud.json");
+        crate::config::save_private(&profile, br#"{"client_id":"fixture","token":"fixture"}"#)
+            .unwrap();
+        let (base, server) = web::fixture_http_server(|base| {
+            let media = json!({"id":12,"title":"Track","duration":120000,"policy":"ALLOW","media":{"transcodings":[
+                {"url":format!("{base}best"),"preset":"mp3_256k","quality":"hq","format":{"protocol":"progressive","mime_type":"audio/mpeg"}},
+                {"url":format!("{base}fallback"),"preset":"mp3_128k","quality":"sq","format":{"protocol":"progressive","mime_type":"audio/mpeg"}}
+            ]}});
+            vec![
+                (200, media.to_string(), ""),
+                (429, String::new(), "Retry-After: 120\r\n"),
+            ]
+        });
+        let track =
+            metadata(&json!({"id":12,"title":"Track","duration":120000,"policy":"ALLOW"})).unwrap();
+        for _ in 0..2 {
+            let mut backend = SoundCloud::new(profile.clone());
+            backend.api.clone_from(&base);
+            let error = backend.resolve(&track).err().unwrap();
+            assert!(error.is::<RateLimited>(), "{error:#}");
+        }
+        assert_eq!(server.join().unwrap().len(), 2);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn session_seed_overrides_the_saved_station_and_survives_restart_without_writes() {

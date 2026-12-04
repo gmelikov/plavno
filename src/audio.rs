@@ -1,4 +1,4 @@
-use crate::backend::{Input, network_error_at, yandex_http};
+use crate::backend::{Input, http_agent, network_error_at, rate_limit::HttpCooldown};
 use anyhow::{Context, Result};
 use ctr::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use plavno_platform::process::Process as Child;
@@ -362,6 +362,7 @@ const MAX_TRACK_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 
 struct HttpReader {
     http: ureq::Agent,
+    cooldown: HttpCooldown,
     url: String,
     fallbacks: VecDeque<String>,
     headers: Vec<(String, String)>,
@@ -376,7 +377,8 @@ struct HttpReader {
 impl HttpReader {
     fn new(url: String, key: Option<[u8; 16]>) -> Self {
         Self {
-            http: yandex_http(),
+            http: http_agent(false),
+            cooldown: HttpCooldown::audio(&url),
             fallbacks: crate::backend::web::youtube_fallbacks(&url).into(),
             headers: Vec::new(),
             url,
@@ -427,6 +429,20 @@ impl HttpReader {
         )
     }
 
+    fn open(&mut self) -> Result<()> {
+        self.read_exact(&mut [0u8; 1]).map_err(|error| {
+            if let Some(crate::stream::Failure::RateLimited(wait)) = error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<crate::stream::Failure>())
+            {
+                crate::backend::RateLimited::for_service("Audio CDN", Duration::from_secs(*wait))
+                    .into()
+            } else {
+                anyhow::Error::from(error).context("Failed to open the audio stream")
+            }
+        })
+    }
+
     fn read_current(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         if bytes.is_empty() {
             return Ok(0);
@@ -435,6 +451,12 @@ impl HttpReader {
             if self.total.is_some_and(|total| self.downloaded >= total) {
                 return Ok(0);
             }
+            let rate_error = |limit: crate::backend::RateLimited| {
+                io::Error::other(crate::stream::Failure::RateLimited(
+                    limit.remaining_seconds(),
+                ))
+            };
+            self.cooldown.guard().map_err(rate_error)?;
             let end = self
                 .downloaded
                 .saturating_add(self.next_chunk_size.saturating_sub(1) as u64);
@@ -446,6 +468,7 @@ impl HttpReader {
                 request = request.header(name, value);
             }
             let mut response = request.call().map_err(|error| self.request_error(error))?;
+            self.cooldown.check(&response).map_err(rate_error)?;
             let mut expected_length = None;
             match response.status().as_u16() {
                 206 => {
@@ -484,6 +507,9 @@ impl HttpReader {
                     expected_length = Some(end - start + 1);
                 }
                 200 if self.downloaded == 0 => {}
+                status @ 400..=599 => {
+                    return Err(self.request_error(ureq::Error::StatusCode(status)));
+                }
                 _ => return Err(io::Error::other("The server does not support HTTP Range")),
             }
             let mut data = response
@@ -533,6 +559,7 @@ impl Read for HttpReader {
                     if self.downloaded == 0 && error.kind() == io::ErrorKind::ConnectionAborted =>
                 {
                     if let Some(next) = self.fallbacks.pop_front() {
+                        self.cooldown = HttpCooldown::audio(&next);
                         self.url = next;
                         self.total = None;
                     } else {
@@ -1086,9 +1113,7 @@ pub fn cache_input(input: Input) -> Result<Arc<CachedAudio>> {
         } => {
             let mut reader = HttpReader::new(url, aes128_key);
             reader.headers = headers;
-            reader
-                .read_exact(&mut [0u8; 1])
-                .context("Failed to open the audio stream")?;
+            reader.open()?;
             let len = reader.total.context("Unknown audio stream length")?;
             let first =
                 std::mem::replace(&mut reader.chunk, io::Cursor::new(Vec::new())).into_inner();
@@ -1113,9 +1138,7 @@ pub fn cache_input(input: Input) -> Result<Arc<CachedAudio>> {
             reader.cipher = key.map(|key| AesCtr::new(&key.into(), &iv.into()));
             reader.skip = skip;
             reader.downloaded = skip;
-            reader
-                .read_exact(&mut [0u8; 1])
-                .context("Failed to open the audio stream")?;
+            reader.open()?;
             let len = reader
                 .total
                 .context("Unknown audio stream length")?
@@ -1287,6 +1310,13 @@ fn prepare_segment(
     }
     let mut decoder = builder.build().map_err(|error| {
         let failure = cache.failure();
+        if let Some(crate::stream::Failure::RateLimited(wait)) = failure {
+            return crate::backend::RateLimited::for_service(
+                "Audio CDN",
+                Duration::from_secs(wait),
+            )
+            .into();
+        }
         let detail = failure
             .map(|failure| failure.to_string())
             .or_else(|| progress.error.lock().unwrap().clone())
@@ -1472,8 +1502,14 @@ mod tests {
             let (primary, worker) = failing_http_server(Some(status));
             let mut reader = HttpReader::new(primary, None);
             reader.fallbacks = [backup_url.clone()].into();
-            assert!(reader.read(&mut [0; 16]).is_err());
+            let error = reader.read(&mut [0; 16]).unwrap_err();
             worker.join().unwrap();
+            if status == 429 {
+                let expected = "Audio CDN rate limit (HTTP 429); retry in 120s";
+                assert_eq!(error.to_string(), expected);
+                let next = reader.read(&mut [0; 16]).unwrap_err();
+                assert!(next.to_string().contains("retry in"));
+            }
             assert_eq!(
                 backup.accept().unwrap_err().kind(),
                 io::ErrorKind::WouldBlock

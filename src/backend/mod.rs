@@ -1,7 +1,7 @@
 mod bridge;
 mod local;
 mod multi;
-mod rate_limit;
+pub(crate) mod rate_limit;
 mod soundcloud;
 mod vk;
 pub(crate) mod web;
@@ -16,7 +16,7 @@ pub use rate_limit::RateLimited;
 pub use soundcloud::SoundCloud;
 pub use vk::Vk;
 pub use yandex::Yandex;
-pub use yandex::http as yandex_http;
+pub(crate) use yandex::http_agent;
 pub use yandex::network_error_at;
 pub use youtube::YouTube;
 

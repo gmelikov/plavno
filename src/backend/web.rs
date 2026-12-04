@@ -21,6 +21,18 @@ pub fn fixture_server(
 pub fn fixture_server_with_headers(
     responses: impl FnOnce(&str) -> Vec<(String, &'static str)>,
 ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    fixture_http_server(|base| {
+        responses(base)
+            .into_iter()
+            .map(|(body, headers)| (200, body, headers))
+            .collect()
+    })
+}
+
+#[cfg(test)]
+pub fn fixture_http_server(
+    responses: impl FnOnce(&str) -> Vec<(u16, String, &'static str)>,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
@@ -31,7 +43,7 @@ pub fn fixture_server_with_headers(
     let responses = responses(&base);
     let worker = std::thread::spawn(move || {
         let mut requests = Vec::new();
-        for (response, extra_headers) in responses {
+        for (status, response, extra_headers) in responses {
             let (mut socket, _) = listener.accept().unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(3)))
@@ -54,7 +66,7 @@ pub fn fixture_server_with_headers(
             reader.read_exact(&mut body).unwrap();
             header.push_str(&String::from_utf8(body).unwrap());
             requests.push(header);
-            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{response}",response.len()).unwrap();
+            write!(socket,"HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{response}",response.len()).unwrap();
         }
         requests
     });
