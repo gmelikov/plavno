@@ -1220,6 +1220,37 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn http_429_blocks_vk_requests_after_restart_for_the_same_account() {
+        let directory = std::env::temp_dir().join(format!(
+            "plavno-vk-backoff-{}-{}",
+            std::process::id(),
+            super::super::yandex_cache::now()
+        ));
+        let profile = directory.join("vk.json");
+        crate::config::save_private(&profile, br#"{"token":"first-fixture"}"#).unwrap();
+        let (base, server) = web::fixture_http_server(|_| {
+            vec![
+                (429, String::new(), "Retry-After: 120\r\n"),
+                (200, json!({"response":{}}).to_string(), ""),
+            ]
+        });
+        for _ in 0..2 {
+            let mut backend = Vk::new(profile.clone());
+            backend.api.clone_from(&base);
+            let error = backend
+                .api("audio.getRecommendations", Vec::new())
+                .unwrap_err();
+            assert!(error.is::<super::super::RateLimited>(), "{error:#}");
+        }
+        crate::config::save_private(&profile, br#"{"token":"other-fixture"}"#).unwrap();
+        let mut other = Vk::new(profile);
+        other.api = base;
+        assert!(other.api("audio.getRecommendations", Vec::new()).is_ok());
+        assert_eq!(server.join().unwrap().len(), 2);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn expired_tokens_exchange_session_cookies_once_and_refresh_before_expiry() {
         let expires = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

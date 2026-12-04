@@ -33,6 +33,22 @@ struct State {
     failures: u32,
 }
 
+impl State {
+    fn evict_oldest(&mut self) -> bool {
+        if let Some(oldest) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.created)
+            .map(|(id, _)| id.clone())
+        {
+            self.entries.remove(&oldest);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -80,12 +96,18 @@ impl Cache {
         (state.version == 1 && state.entries.len() <= MAX_ENTRIES).then_some(state)
     }
 
-    fn save(&self) {
-        if let Some(path) = &self.path
-            && let Ok(bytes) = serde_json::to_vec(&self.state)
-            && bytes.len() as u64 <= MAX_BYTES
-        {
-            let _ = crate::config::save_private(path, &bytes);
+    fn save(&mut self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        while let Ok(bytes) = serde_json::to_vec(&self.state) {
+            if bytes.len() as u64 <= MAX_BYTES {
+                let _ = crate::config::save_private(path, &bytes);
+                return;
+            }
+            if !self.state.evict_oldest() {
+                return;
+            }
         }
     }
 
@@ -130,13 +152,7 @@ impl Cache {
                 .entries
                 .insert(id.into(), Entry { created: now, info });
             while state.entries.len() > MAX_ENTRIES {
-                let oldest = state
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.created)
-                    .map(|(id, _)| id.clone())
-                    .unwrap();
-                state.entries.remove(&oldest);
+                state.evict_oldest();
             }
             if state.blocked_until <= now {
                 state.blocked_until = 0;
@@ -215,6 +231,24 @@ mod tests {
             "transport":"raw","url":"https://example.test/signed?token=secret"}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn oversized_entries_cannot_prevent_persisting_cooldowns() {
+        let directory = std::env::temp_dir().join(format!(
+            "plavno-large-yandex-cache-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        let mut cache = Cache::persistent(directory.clone(), "fixture");
+        let oversized = serde_json::from_value(serde_json::json!({"codec":"mp3","quality":"high","bitrate":320,
+            "transport":"raw","url":format!("https://example.test/?{}", "x".repeat(MAX_BYTES as usize))})).unwrap();
+        cache.insert("1", oversized, 100);
+        cache.throttled(Some("120"), 101);
+        let mut restarted = Cache::persistent(directory.clone(), "fixture");
+        assert!(restarted.get("1", 102).is_none());
+        assert!(restarted.guard(102).unwrap_err().is::<RateLimited>());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
