@@ -167,6 +167,7 @@ impl Multi {
 }
 
 pub(super) fn random_index(upper: usize, random: &mut impl Read) -> Result<usize> {
+    ensure!(upper > 0, "Invalid shuffle range");
     let bound = upper as u64;
     let limit = u64::MAX - u64::MAX % bound;
     loop {
@@ -204,6 +205,32 @@ impl Backend for Multi {
             .iter()
             .any(|s| s.key == self.selected && s.favorites_shuffle)
     }
+    fn supports_wave_styles(&self) -> bool {
+        self.services
+            .iter()
+            .any(|s| s.key == self.selected && s.wave_styles)
+    }
+    fn allows_repeats(&self) -> bool {
+        self.services
+            .iter()
+            .any(|s| s.key == self.selected && s.allow_repeats)
+    }
+    fn set_wave_style(&mut self, style: WaveStyle) -> Result<()> {
+        if self.selected == "mixed" {
+            for slot in &mut self.slots {
+                if slot.backend.supports_wave_styles() {
+                    slot.backend.set_wave_style(style)?;
+                }
+            }
+            return Ok(());
+        }
+        let selected = self.selected;
+        let backend = &mut self.slot(selected)?.backend;
+        if backend.supports_wave_styles() {
+            backend.set_wave_style(style)?;
+        }
+        Ok(())
+    }
     fn start(&mut self) -> Result<Vec<Track>> {
         self.start_source(self.selected, PlaybackMode::MyVibe)
     }
@@ -213,6 +240,16 @@ impl Backend for Multi {
         mode: PlaybackMode,
         style: WaveStyle,
     ) -> Result<Vec<Track>> {
+        let service = self
+            .services
+            .iter()
+            .find(|s| s.key == source)
+            .context("Unknown source")?;
+        ensure!(service.available, "{}", service.status);
+        ensure!(
+            source != "mixed" || mode == PlaybackMode::MyVibe,
+            "Select a service to play its favorites"
+        );
         if source == "mixed" {
             for slot in &mut self.slots {
                 if slot.backend.supports_wave_styles() {
@@ -238,21 +275,28 @@ impl Backend for Multi {
             source != "mixed" || mode == PlaybackMode::MyVibe,
             "Select a service to play its favorites"
         );
-        self.selected = service.key;
-        for slot in &mut self.slots {
-            if source != "mixed" && slot.backend.key() != source {
-                slot.backend.suspend();
+        let key = service.key;
+        if source != "mixed" {
+            let mut tracks = self.slot(source)?.backend.start_mode(mode)?;
+            Self::tag(source, &mut tracks);
+            self.selected = key;
+            for slot in &mut self.slots {
+                if slot.backend.key() != source {
+                    slot.backend.suspend();
+                }
+                slot.queue.clear();
+                slot.started = false;
+                slot.failed = false;
             }
+            return Ok(tracks);
+        }
+        self.selected = key;
+        for slot in &mut self.slots {
             slot.queue.clear();
             slot.started = false;
             slot.failed = false;
         }
-        if source == "mixed" {
-            return self.mixed(&[]);
-        }
-        let mut tracks = self.slot(source)?.backend.start_mode(mode)?;
-        Self::tag(source, &mut tracks);
-        Ok(tracks)
+        self.mixed(&[])
     }
     fn more(&mut self, history: &[String]) -> Result<Vec<Track>> {
         if self.selected == "mixed" {
@@ -262,7 +306,16 @@ impl Backend for Multi {
         let prefix = format!("{source}:");
         let history: Vec<_> = history
             .iter()
-            .map(|id| id.strip_prefix(&prefix).unwrap_or(id).to_owned())
+            .filter_map(|id| {
+                if let Some(stripped) = id.strip_prefix(&prefix) {
+                    Some(stripped.to_owned())
+                } else {
+                    let foreign = id.split_once(':').is_some_and(|(key, _)| {
+                        self.services.iter().any(|service| service.key == key)
+                    });
+                    (!foreign).then(|| id.clone())
+                }
+            })
             .collect();
         let mut tracks = self.slot(source)?.backend.more(&history)?;
         Self::tag(source, &mut tracks);
@@ -432,8 +485,17 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].source, "spotify");
         multi.start_source("spotify", PlaybackMode::MyVibe).unwrap();
-        multi.more(&["spotify:1".into()]).unwrap();
-        assert!(calls.lock().unwrap().contains(&"spotify:more:1".into()));
+        assert!(multi.start_source("yandex", PlaybackMode::MyVibe).is_err());
+        assert_eq!(multi.key(), "spotify");
+        multi
+            .more(&["spotify:1".into(), "yandex:2".into(), "file:///old".into()])
+            .unwrap();
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .contains(&"spotify:more:1,file:///old".into())
+        );
         assert!(
             multi
                 .start_source("mixed", PlaybackMode::FavoritesShuffle)
