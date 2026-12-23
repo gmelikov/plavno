@@ -184,12 +184,15 @@ Before downloading, plavno honors yt-dlp's `available_at` timestamp for the sele
 audio format. Some YouTube streams reject early downloads with HTTP 403; waiting
 does not require another metadata request or a CDN probe. A wait longer than two
 minutes is reported as unavailable instead of keeping playback pending.
-HTTP 429 pauses further metadata and likes requests, with a private account-scoped cooldown
+HTTP 429 pauses further metadata and rating requests, with a private account-scoped cooldown
 that survives restarts. Update yt-dlp if YouTube changes break extraction.
 
 With signed-in YouTube cookies, `l` reads and toggles the track's like in your
-account, including while playing `mixed`. Public radio without cookies has no
-likes. If the export lacks `SAPISID` or `__Secure-3PAPISID`, or YouTube rejects the
+account, including while playing `mixed`. Pressing `d` replaces any like with a
+dislike. Pressing `u` checks the current rating and clears a confirmed dislike.
+It leaves a newer like intact and does not restore a previous like. If YouTube
+returns an ambiguous rating, only the local block is removed. Public radio
+without cookies has no account ratings. If the export lacks `SAPISID` or `__Secure-3PAPISID`, or YouTube rejects the
 session, refresh the export. For multiple Google accounts, the optional profile
 field `"auth_user":"1"` selects the account index; the default is `"0"`. Legacy
 browser headers retain their `X-Goog-AuthUser` selection.

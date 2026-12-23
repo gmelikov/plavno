@@ -687,13 +687,14 @@ impl Engine {
         self.loading = false;
         self.evict(&track);
         self.trim_cache();
+        // Submit the rating before play_next can request another recommendation batch.
+        self.request(Request::SetDislike(entry.track, true));
         if self.stopped {
             self.selected = self.queue.next(None);
             self.trim_cache();
         } else {
             self.play_next();
         }
-        self.request(Request::SetDislike(entry.track, true));
         self.message = format!("Disliked: {} · u Undo", track.title);
     }
 

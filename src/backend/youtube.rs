@@ -573,6 +573,12 @@ impl Backend for YouTube {
         }
         self.read_rating(track)
     }
+    fn set_dislike(&mut self, track: &Track, disliked: bool) -> Result<bool> {
+        if !self.supports_favorites() {
+            return Ok(false);
+        }
+        self.dislike(track, disliked)
+    }
     fn toggle_favorite(&mut self, track: &Track) -> Result<bool> {
         self.rate(track)
     }

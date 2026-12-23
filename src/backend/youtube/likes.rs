@@ -39,16 +39,26 @@ pub(super) fn authorization(cookies: &str, now: u64) -> Result<String> {
     ))
 }
 
-fn like_status(value: &Value) -> Option<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rating {
+    Like,
+    Dislike,
+    Neutral,
+    // A menu offering "like" alone does not distinguish neutral from disliked.
+    NotLiked,
+}
+
+fn like_status(value: &Value) -> Option<Rating> {
     match value.as_str()? {
-        "LIKE" => Some(true),
-        "INDIFFERENT" | "DISLIKE" => Some(false),
+        "LIKE" => Some(Rating::Like),
+        "DISLIKE" => Some(Rating::Dislike),
+        "INDIFFERENT" => Some(Rating::Neutral),
         _ => None,
     }
 }
 
 // A modern overlay has no video ID of its own; bind it to the current endpoint.
-fn selected_rating(value: &Value, id: &str) -> Option<bool> {
+fn selected_rating(value: &Value, id: &str) -> Option<Rating> {
     if value
         .pointer("/currentVideoEndpoint/watchEndpoint/videoId")
         .and_then(Value::as_str)
@@ -80,25 +90,23 @@ fn selected_rating(value: &Value, id: &str) -> Option<bool> {
     }
 }
 
-fn rating(value: &Value) -> Option<bool> {
-    if let Some(status) = value
-        .pointer("/likeButtonRenderer/likeStatus")
-        .and_then(Value::as_str)
-    {
-        return match status {
-            "LIKE" => Some(true),
-            "INDIFFERENT" | "DISLIKE" => Some(false),
-            _ => None,
-        };
+pub(super) fn rating(value: &Value) -> Option<Rating> {
+    if let Some(status) = value.pointer("/likeButtonRenderer/likeStatus") {
+        return like_status(status);
     }
-    // The default endpoint is the action available now, hence the inverse state.
-    if let Some(status) = value
-        .pointer("/musicToggleMenuServiceItemRenderer/defaultServiceEndpoint/likeEndpoint/status")
-        .and_then(Value::as_str)
-    {
-        return match status {
-            "INDIFFERENT" => Some(true),
-            "LIKE" => Some(false),
+    if let Some(menu) = value.get("musicToggleMenuServiceItemRenderer") {
+        let action = menu
+            .pointer("/defaultServiceEndpoint/likeEndpoint/status")?
+            .as_str()?;
+        return match action {
+            "INDIFFERENT" => match menu
+                .pointer("/toggledServiceEndpoint/likeEndpoint/status")
+                .and_then(Value::as_str)
+            {
+                Some("DISLIKE") => Some(Rating::Dislike),
+                _ => Some(Rating::Like),
+            },
+            "LIKE" => Some(Rating::NotLiked),
             _ => None,
         };
     }
@@ -370,29 +378,53 @@ impl YouTube {
         if let Some((_, liked)) = self.session()?.liked.iter().find(|(id, _)| id == &track.id) {
             return Ok(Some(*liked));
         }
+        Ok(Some(self.fetch_rating(track)? == Rating::Like))
+    }
+
+    fn fetch_rating(&mut self, track: &Track) -> Result<Rating> {
         let value = self.api(
             "next",
             json!({"videoId":track.id,"playlistId":format!("RDAMVM{}",track.id),"isAudioOnly":true,"enablePersistentPlaylistPanel":true,"tunerSettingValue":"AUTOMIX_SETTING_NORMAL","watchEndpointMusicSupportedConfigs":{"watchEndpointMusicConfig":{"hasPersistentPlaylistPanel":true,"musicVideoType":"MUSIC_VIDEO_TYPE_ATV"}}}),
         )?;
-        let liked = selected_rating(&value, &track.id)
-            .context("YouTube did not return this track's like state")?;
-        self.remember_rating(&track.id, liked);
-        Ok(Some(liked))
+        let rating = selected_rating(&value, &track.id)
+            .context("YouTube did not return this track's rating")?;
+        self.remember_rating(&track.id, rating == Rating::Like);
+        Ok(rating)
+    }
+
+    fn write_rating(&mut self, track: &Track, rating: Rating) -> Result<()> {
+        let endpoint = match rating {
+            Rating::Like => "like/like",
+            Rating::Dislike => "like/dislike",
+            Rating::Neutral => "like/removelike",
+            Rating::NotLiked => anyhow::bail!("Ambiguous YouTube rating"),
+        };
+        self.api(endpoint, json!({"target":{"videoId":track.id}}))?;
+        self.remember_rating(&track.id, rating == Rating::Like);
+        Ok(())
+    }
+
+    pub(super) fn dislike(&mut self, track: &Track, disliked: bool) -> Result<bool> {
+        ensure!(valid_id(&track.id), "Invalid YouTube video ID");
+        if disliked {
+            self.write_rating(track, Rating::Dislike)?;
+        } else {
+            // removelike clears either thumb. A local block can predate sync,
+            // follow a failed write, or outlive a change in another client.
+            match self.fetch_rating(track)? {
+                Rating::Dislike => self.write_rating(track, Rating::Neutral)?,
+                Rating::Like | Rating::Neutral => (),
+                Rating::NotLiked => anyhow::bail!("YouTube did not confirm a dislike"),
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn rate(&mut self, track: &Track) -> Result<bool> {
         let liked = !self
             .read_rating(track)?
             .context("YouTube did not return a like state")?;
-        self.api(
-            if liked {
-                "like/like"
-            } else {
-                "like/removelike"
-            },
-            json!({"target":{"videoId":track.id}}),
-        )?;
-        self.remember_rating(&track.id, liked);
+        self.write_rating(track, if liked { Rating::Like } else { Rating::Neutral })?;
         Ok(liked)
     }
 
@@ -729,7 +761,7 @@ pub(super) mod tests {
             } else {
                 assert_eq!(
                     selected_rating(&value, "5LGUgChapj4"),
-                    Some(false),
+                    Some(Rating::Neutral),
                     "Public player like state was not recognized"
                 );
             }
@@ -739,19 +771,108 @@ pub(super) mod tests {
     #[test]
     fn player_overlays_expose_ratings_outside_the_playlist_panel() {
         let legacy = json!({"playerOverlays":{"playerOverlayRenderer":{"actions":[{"likeButtonRenderer":{"target":{"videoId":"5LGUgChapj4"},"likeStatus":"LIKE"}}]}}});
-        assert_eq!(selected_rating(&legacy, "5LGUgChapj4"), Some(true));
+        assert_eq!(selected_rating(&legacy, "5LGUgChapj4"), Some(Rating::Like));
         assert_eq!(selected_rating(&legacy, "abcdefghijk"), None);
         let mut modern = json!({
             "currentVideoEndpoint":{"watchEndpoint":{"videoId":"5LGUgChapj4"}},
             "playerOverlays":{"playerOverlayRenderer":{"videoActionBar":{"videoActionBarViewModel":{"buttons":[{"buttonViewModel":{"segmentedLikeDislikeButtonViewModel":{"likeButtonViewModel":{"likeButtonViewModel":{"likeStatusEntity":{"key":"opaque-key","likeStatus":"INDIFFERENT"}}}}}}]}}}},
             "frameworkUpdates":{"entityBatchUpdate":{"mutations":[{"payload":{"likeStatusEntity":{"key":"unrelated-key","likeStatus":"LIKE"}}}]}}
         });
-        assert_eq!(selected_rating(&modern, "5LGUgChapj4"), Some(false));
+        assert_eq!(
+            selected_rating(&modern, "5LGUgChapj4"),
+            Some(Rating::Neutral)
+        );
         assert_eq!(selected_rating(&modern, "abcdefghijk"), None);
         modern["playerOverlays"]["playerOverlayRenderer"]["videoActionBar"]["videoActionBarViewModel"]
             ["buttons"][0]["buttonViewModel"]["segmentedLikeDislikeButtonViewModel"]["likeButtonViewModel"]
             ["likeButtonViewModel"]["likeStatusEntity"]["likeStatus"] = json!("DISLIKE");
-        assert_eq!(selected_rating(&modern, "5LGUgChapj4"), Some(false));
+        assert_eq!(
+            selected_rating(&modern, "5LGUgChapj4"),
+            Some(Rating::Dislike)
+        );
+    }
+
+    #[test]
+    fn dislikes_sync_and_undo_checks_the_current_thumb() {
+        let fixture = Fixture::new();
+        let mut youtube = account(&fixture);
+        let track = track("5LGUgChapj4");
+        let status = |value: &str| json!({"likeButtonRenderer":{"target":{"videoId":track.id},"likeStatus":value}});
+        let (base, worker) = server(vec![
+            (200, json!({})),
+            (200, status("DISLIKE")),
+            (200, json!({})),
+            (403, json!({})),
+            (200, status("LIKE")),
+            (200, status("INDIFFERENT")),
+            (200, state(&track.id, "LIKE")),
+        ]);
+        youtube.api_base = Some(base);
+        youtube.session().unwrap();
+        youtube.remember_rating(&track.id, true);
+        youtube.session.as_mut().unwrap().favorites = Some(VecDeque::from([track.clone()]));
+        assert!(youtube.set_dislike(&track, true).unwrap());
+        assert_eq!(youtube.favorite_state(&track).unwrap(), Some(false));
+        assert!(
+            youtube
+                .session()
+                .unwrap()
+                .favorites
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(youtube.set_dislike(&track, false).unwrap());
+        youtube.remember_rating(&track.id, true);
+        assert!(youtube.set_dislike(&track, true).is_err());
+        assert_eq!(youtube.favorite_state(&track).unwrap(), Some(true));
+        assert!(youtube.set_dislike(&track, false).unwrap());
+        assert_eq!(youtube.favorite_state(&track).unwrap(), Some(true));
+        assert!(youtube.set_dislike(&track, false).unwrap());
+        assert!(youtube.set_dislike(&track, false).is_err());
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 7);
+        for (request, endpoint) in requests.iter().zip([
+            "like/dislike",
+            "next",
+            "like/removelike",
+            "like/dislike",
+            "next",
+            "next",
+            "next",
+        ]) {
+            assert!(request.starts_with(&format!("POST /{endpoint}?")));
+            let body: Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            if endpoint == "next" {
+                assert_eq!(body["videoId"], track.id);
+            } else {
+                assert_eq!(body["target"], json!({"videoId":track.id}));
+            }
+        }
+        assert!(fixture.calls().is_empty());
+    }
+
+    #[test]
+    fn public_dislikes_stay_local_and_account_dislikes_honor_cooldown() {
+        let fixture = Fixture::new();
+        let mut youtube = fixture.backend();
+        let song = track("5LGUgChapj4");
+        assert!(!youtube.set_dislike(&song, true).unwrap());
+        assert!(!youtube.set_dislike(&song, false).unwrap());
+        let mut youtube = account(&fixture);
+        let (base, worker) = server(vec![(429, json!({}))]);
+        youtube.api_base = Some(base);
+        assert!(youtube.set_dislike(&track("bad"), true).is_err());
+        for disliked in [true, false, true] {
+            assert!(
+                youtube
+                    .set_dislike(&song, disliked)
+                    .unwrap_err()
+                    .is::<RateLimited>()
+            );
+        }
+        assert_eq!(worker.join().unwrap().len(), 1);
     }
 
     #[test]
