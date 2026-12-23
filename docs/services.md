@@ -203,6 +203,12 @@ Press `n` while a YouTube track loads to skip it if another track is queued.
 Plavno cancels the obsolete lookup. Press `p` to return to a cached previous
 track while keeping the pending track as its adjacent preload.
 
+To diagnose slow skips, run `PLAVNO_TIMINGS=1 plavno --source ytmusic`, press
+`n`, then quit with `q`. The last 64 playback events appear on stderr after
+exit. Times are milliseconds since the first event. Each load has a local
+sequence number. A prefetch hit means the decoder was ready at the switch.
+The output timestamp marks handoff to the player, before device latency.
+
 Before downloading, plavno honors yt-dlp's `available_at` timestamp for the selected
 audio format. Some YouTube streams reject early downloads with HTTP 403; waiting
 does not require another metadata request or a CDN probe. A wait longer than two

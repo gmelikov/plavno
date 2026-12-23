@@ -3,6 +3,7 @@ use crate::{
     backend::{Backend, Feedback, PlaybackMode, Service, Track, WaveStyle},
     dislikes::Dislikes,
     history::{self, Entry},
+    timings::mark,
 };
 use anyhow::Result;
 use crossterm::event::Event as TerminalEvent;
@@ -148,6 +149,7 @@ fn prepare(
             })()
             .and_then(|buffer| {
                 anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Loading cancelled");
+                mark(serial, "audio opened");
                 let _ = tx.send(Event::Cached(epoch, serial, track.clone(), buffer.clone()));
                 match at {
                     Preparation::Playback(0.0) => crate::audio::prepare(buffer, cancel),
@@ -160,6 +162,14 @@ fn prepare(
                 }
             })
             .map(Box::new);
+            mark(
+                serial,
+                if result.is_ok() {
+                    "decoder ready"
+                } else {
+                    "preparation failed"
+                },
+            );
             let _ = tx.send(Event::Prepared(epoch, serial, track, result));
         });
     if let Err(error) = spawn {
@@ -361,7 +371,24 @@ impl Engine {
                             if cancel.load(Ordering::Relaxed) {
                                 continue;
                             }
-                            match backend.resolve_cancellable(&track, &cancel) {
+                            mark(serial, "resolving");
+                            let result = backend.resolve_cancellable(&track, &cancel);
+                            match &result {
+                                Ok(crate::backend::Input::Deferred { ready, .. }) => {
+                                    crate::timings::record(
+                                        serial,
+                                        "resolved",
+                                        Some(
+                                            ready
+                                                .saturating_duration_since(Instant::now())
+                                                .as_millis(),
+                                        ),
+                                    );
+                                }
+                                Ok(_) => mark(serial, "resolved"),
+                                Err(_) => mark(serial, "resolve failed"),
+                            }
+                            match result {
                                 Ok(input) => {
                                     if cancel.load(Ordering::Relaxed) {
                                         continue;
@@ -450,6 +477,7 @@ impl Engine {
 
     fn prepare_track(&mut self, serial: u64, track: Track, cancel: Arc<AtomicBool>) {
         if let Some(buffer) = self.cache.get(&track.cache_key()).cloned() {
+            mark(serial, "RAM hit");
             prepare(
                 &self.events,
                 self.epoch,
@@ -460,6 +488,7 @@ impl Engine {
                 Preparation::Playback(0.0),
             );
         } else {
+            mark(serial, "queued");
             self.request(Request::Resolve(self.epoch, serial, track, cancel));
         }
     }
@@ -581,6 +610,7 @@ impl Engine {
             self.trim_cache();
             return;
         }
+        mark(self.active_serial, "next");
         self.advance(Feedback::Skipped);
     }
 
@@ -1012,6 +1042,14 @@ impl Engine {
                     self.active_serial = prefetch.serial;
                     self.playback_serial = self.active_serial;
                     self.cancel = prefetch.cancel;
+                    mark(
+                        prefetch.serial,
+                        match &prefetch.result {
+                            Some(Ok(_)) => "prefetch hit",
+                            Some(Err(_)) => "prefetch failed",
+                            None => "prefetch pending",
+                        },
+                    );
                     match prefetch.result {
                         Some(Ok(prepared)) => {
                             self.handle(Event::Prepared(
@@ -1374,6 +1412,7 @@ impl Engine {
                                 .as_ref()
                                 .map_or(self.speed, |scrub| scrub.active_speed.abs()),
                         );
+                        mark(serial, "sent to output");
                         let seeking = self.seeking.take();
                         if seeking.is_some() {
                             self.seek_revision += 1;

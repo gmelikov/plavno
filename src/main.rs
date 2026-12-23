@@ -31,6 +31,7 @@ mod stream;
 mod terminal_backend;
 mod terminal_input;
 mod text_selection;
+mod timings;
 mod tui;
 mod visualization;
 mod wave;
@@ -53,7 +54,9 @@ use mpris::Mpris as MediaControls;
 use windows_media::MediaControls;
 
 fn main() {
-    if let Err(error) = run() {
+    let result = run();
+    timings::report();
+    if let Err(error) = result {
         eprintln!("plavno: {error:#}");
         std::process::exit(1);
     }
