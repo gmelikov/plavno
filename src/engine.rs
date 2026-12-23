@@ -573,7 +573,7 @@ impl Engine {
     }
 
     pub fn next(&mut self) {
-        if self.loading {
+        if self.loading && !self.can_next() {
             return;
         }
         if self.stopped {
@@ -585,7 +585,7 @@ impl Engine {
     }
 
     pub fn previous(&mut self) {
-        if self.loading {
+        if self.loading && !self.can_previous() {
             return;
         }
         let current = self.media_track().cloned();
@@ -596,6 +596,19 @@ impl Engine {
         if self.stopped {
             self.selected = Some(track);
             self.trim_cache();
+            return;
+        }
+        if self.loading {
+            // Previous is cached. The selection becomes its adjacent prefetch,
+            // retaining its serial and cancellation token across the handoff.
+            let pending = Prefetch {
+                serial: self.active_serial,
+                track: self.selected.take().unwrap(),
+                cancel: self.cancel.clone(),
+                result: None,
+            };
+            self.load(Some(track));
+            self.prefetch = Some(pending);
             return;
         }
         self.finish(Feedback::Skipped);
@@ -1561,11 +1574,32 @@ impl Engine {
     pub fn playback_id(&self) -> (u64, u64) {
         (self.epoch, self.playback_serial)
     }
+    fn is_youtube(&self, track: &Track) -> bool {
+        track.source == "ytmusic" || track.source.is_empty() && self.source == "ytmusic"
+    }
+
+    fn pending_youtube_track(&self) -> bool {
+        self.preparing
+            && self.current.is_none()
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|track| self.is_youtube(track))
+    }
+
     pub fn can_next(&self) -> bool {
-        !self.loading && (!self.queue.upcoming.is_empty() || !self.exhausted)
+        if self.loading {
+            return self.pending_youtube_track() && !self.queue.upcoming.is_empty();
+        }
+        !self.queue.upcoming.is_empty() || !self.exhausted
     }
     pub fn can_previous(&self) -> bool {
-        !self.loading && !self.queue.past.is_empty()
+        self.queue.past.back().is_some_and(|track| {
+            !self.loading
+                || self.pending_youtube_track()
+                    && self.prefetch.is_none()
+                    && self.cache.contains_key(&track.cache_key())
+        })
     }
     pub fn can_play(&self) -> bool {
         self.media_track().is_some() || !self.queue.upcoming.is_empty()
@@ -2201,6 +2235,47 @@ mod tests {
         });
         assert_eq!(log.lock().unwrap().more_history.len(), 3);
         assert!(log.lock().unwrap().resolved.is_empty());
+    }
+
+    #[test]
+    fn rapid_youtube_navigation_transfers_pending_load_then_cancels_when_skipped() {
+        let (release, gate) = mpsc::channel();
+        let log = Arc::new(Mutex::new(ServiceLog {
+            gate: Some(("2".into(), gate)),
+            ..ServiceLog::default()
+        }));
+        let (mut engine, _, events) = Engine::new(Box::new(TestBackend(log.clone()))).unwrap();
+        engine.paused = true;
+        engine.start();
+        engine.source = "ytmusic";
+        pump(&mut engine, &events, |e| {
+            e.track().is_some() && e.prefetch.is_some()
+        });
+        let pending = engine.prefetch.as_ref().unwrap().cancel.clone();
+        engine.next();
+        assert!(engine.loading && engine.can_previous());
+        engine.previous();
+        pump(&mut engine, &events, |e| e.track().is_some());
+        assert_eq!(engine.track().unwrap().id, "1");
+        assert!(!pending.load(Ordering::Relaxed));
+        engine.next();
+        assert!(engine.loading && engine.can_next());
+        assert!(Arc::ptr_eq(&pending, &engine.cancel));
+        engine.next();
+        assert!(pending.load(Ordering::Relaxed));
+        release.send(()).unwrap();
+        pump(&mut engine, &events, |e| e.track().is_some());
+        assert_eq!(engine.track().unwrap().id, "3");
+        assert!(!engine.history.iter().any(|entry| entry.track.id == "2"));
+        assert!(
+            log.lock()
+                .unwrap()
+                .resolved
+                .iter()
+                .filter(|(id, _)| id == "2")
+                .count()
+                <= 1
+        );
     }
 
     #[test]

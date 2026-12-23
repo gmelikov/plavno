@@ -199,6 +199,10 @@ executables, wrappers and incompatible Python installations use the regular CLI.
 Flat playlist requests still use the CLI. Plavno never retries a dispatched
 worker request through the CLI. Signed audio URLs stay in RAM.
 
+Press `n` while a YouTube track loads to skip it if another track is queued.
+Plavno cancels the obsolete lookup. Press `p` to return to a cached previous
+track while keeping the pending track as its adjacent preload.
+
 Before downloading, plavno honors yt-dlp's `available_at` timestamp for the selected
 audio format. Some YouTube streams reject early downloads with HTTP 403; waiting
 does not require another metadata request or a CDN probe. A wait longer than two
