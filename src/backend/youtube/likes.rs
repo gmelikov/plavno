@@ -117,7 +117,7 @@ pub(super) fn rating(value: &Value) -> Option<Rating> {
     }
 }
 
-fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+pub(super) fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     match value {
         Value::Object(object) => object
             .get(key)
@@ -150,11 +150,19 @@ fn music_anchor(value: &Value, radio: bool) -> Option<String> {
     }
 }
 
-fn text(value: &Value) -> String {
+pub(super) fn text(value: &Value) -> String {
     value["runs"]
         .as_array()
         .map(|runs| runs.iter().filter_map(|r| r["text"].as_str()).collect())
         .unwrap_or_default()
+}
+
+pub(super) fn duration(s: &str) -> Option<f64> {
+    s.split(':')
+        .try_fold(0u64, |sum, part| {
+            sum.checked_mul(60)?.checked_add(part.parse().ok()?)
+        })
+        .map(|s| s as f64)
 }
 
 fn music_track(item: &Value) -> Option<Track> {
@@ -190,12 +198,7 @@ fn music_track(item: &Value) -> Option<Track> {
     let duration = item
         .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text")
         .map(text)
-        .and_then(|s| {
-            s.split(':').try_fold(0u64, |sum, part| {
-                sum.checked_mul(60)?.checked_add(part.parse().ok()?)
-            })
-        })
-        .map(|s| s as f64);
+        .and_then(|s| duration(&s));
     let (cover_url, cover_edge) = find(item, "thumbnails")
         .and_then(Value::as_array)
         .and_then(|images| super::thumbnail_url(images))
@@ -275,7 +278,16 @@ impl YouTube {
         Ok(RateLimited::for_service("YouTube", Duration::from_secs(until - now)).into())
     }
 
-    pub(super) fn api(&mut self, endpoint: &str, mut body: Value) -> Result<Value> {
+    pub(super) fn api(&mut self, endpoint: &str, body: Value) -> Result<Value> {
+        self.api_page(endpoint, body, None)
+    }
+
+    pub(super) fn api_page(
+        &mut self,
+        endpoint: &str,
+        mut body: Value,
+        continuation: Option<&str>,
+    ) -> Result<Value> {
         self.check_cooldown()?;
         let path =
             self.session()?.cookies.as_ref().context(
@@ -290,11 +302,16 @@ impl YouTube {
         let base = format!("{ORIGIN}/youtubei/v1/");
         #[cfg(test)]
         let base = self.api_base.clone().unwrap_or(base);
+        let mut url = format!("{base}{endpoint}?prettyPrint=false");
+        if let Some(token) = continuation {
+            // InnerTube already percent-encodes the token.
+            url.push_str(&format!("&ctoken={token}&continuation={token}"));
+        }
         // yt-dlp's private jar remains the source of cookies, including rotations.
         self.api.cookie_jar_lock().clear();
         let mut response = self
             .api
-            .post(format!("{base}{endpoint}?prettyPrint=false"))
+            .post(url)
             .header("Origin", ORIGIN)
             .header("X-Origin", ORIGIN)
             .header("Authorization", auth)
@@ -347,9 +364,8 @@ impl YouTube {
         Ok(value)
     }
 
-    pub(super) fn personal_seed(&mut self) -> Result<String> {
-        let home = self.api("browse", json!({"browseId":"FEmusic_home"}))?;
-        if let Some(id) = music_anchor(&home, true).or_else(|| music_anchor(&home, false)) {
+    pub(super) fn personal_seed(&mut self, home: &Value) -> Result<String> {
+        if let Some(id) = music_anchor(home, true).or_else(|| music_anchor(home, false)) {
             return Ok(id);
         }
         // A music account can have likes even when its home recommendations are empty.
@@ -361,7 +377,7 @@ impl YouTube {
             .context("No music recommendations or liked songs found; open music.youtube.com to set up your music recommendations, or use --seed")
     }
 
-    fn remember_rating(&mut self, id: &str, liked: bool) {
+    pub(super) fn remember_rating(&mut self, id: &str, liked: bool) {
         let session = self.session.as_mut().unwrap();
         session.liked.retain(|(key, _)| key != id);
         session.liked.push_back((id.into(), liked));

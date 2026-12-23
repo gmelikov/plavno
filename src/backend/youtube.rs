@@ -1,4 +1,5 @@
 mod likes;
+mod mix;
 mod mood;
 
 use super::stream_cache::StreamCache;
@@ -35,6 +36,7 @@ pub struct YouTube {
 struct Session {
     radio: Option<String>,
     personal: bool,
+    mix: Option<mix::Continuation>,
     playlist: String,
     offset: usize,
     cookies: Option<PathBuf>,
@@ -201,6 +203,7 @@ impl YouTube {
             }
             let account = format!("{:x}", digest.finalize());
             let mut session = Session {
+                mix: None,
                 personal: radio.is_none() && playlist == "RDMM",
                 radio,
                 playlist,
@@ -310,9 +313,10 @@ impl YouTube {
         if self.style != WaveStyle::Balanced {
             return self.mood_batch(history);
         }
-        if self.session()?.personal && self.session()?.radio.is_none() {
-            let anchor = self.personal_seed()?;
-            self.session.as_mut().unwrap().radio = Some(anchor);
+        if self.session()?.personal
+            && let Some(batch) = self.personal_batch(history)?
+        {
+            return Ok(batch);
         }
         let session = self.session()?;
         let seed = session.radio.clone();

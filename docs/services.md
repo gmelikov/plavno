@@ -139,7 +139,7 @@ For Spotify or custom YouTube settings, run `plavno login spotify` or
 | Service | Profile example | Requirements |
 |---|---|---|
 | Spotify | `{"token":"ACCESS_TOKEN","client_id":"OAUTH_CLIENT_ID"}` | Premium; OAuth token with `streaming` scope. Pass `--seed spotify:track:TRACK_ID` when starting playback, or add `seed` to the profile. Reusable credentials are saved privately. |
-| YouTube Music | `{"cookies":"/absolute/path/youtube-cookies.txt"}` | Private Netscape cookies for the personal `RDMM` mix. Saved seeds (`{"seed":"VIDEO_ID_OR_URL"}`) and playlists (`{"playlist":"PLAYLIST_ID"}`) are also supported. Cookies are passed through a temporary private copy; the original file is preserved. Legacy `headers` profiles with a Cookie header remain supported. |
+| YouTube Music | `{"cookies":"/absolute/path/youtube-cookies.txt"}` | Private Netscape cookies for personal mixes. Saved seeds (`{"seed":"VIDEO_ID_OR_URL"}`) and playlists (`{"playlist":"PLAYLIST_ID"}`) are also supported. Cookies are passed through a temporary private copy; the original file is preserved. Legacy `headers` profiles with a Cookie header remain supported. |
 
 To start public YouTube Music radio without creating a connection profile:
 
@@ -156,11 +156,16 @@ credentials and Premium. Select one of these sources explicitly; `--seed`
 cannot be combined with `--source mixed`, `--favorites`, `--favorites-newest`, or `--file`.
 Rebuild the Spotify helper when updating a source installation.
 
-With cookies alone, plavno reads YouTube Music home recommendations to choose a
-starting song, preferring a music radio endpoint, then opens the personal `RDMM`
-mix with that video ID. If Music home has no song, it reads one metadata page of
-Liked Music to find an anchor. The starting song stays in RAM; the profile is not
-changed, and later radio batches reuse the anchor without another home request.
+With cookies alone, plavno looks for Supermix on YouTube Music Home. When the
+card is available, plavno requests its queue by playlist ID, keeps the first song
+and follows YouTube Music's continuation tokens. Press `w` to request a fresh
+queue. This does not guarantee different songs. Audio still requires yt-dlp.
+
+If Home has no Supermix or the queue is empty, plavno uses the same Home response
+to choose a starting song for the personal `RDMM` mix, preferring a music radio
+endpoint. If needed, it checks one page of Liked Music. When a Supermix queue
+runs out, `RDMM` starts from its last track. Queue state stays in RAM and never
+changes the profile. Sign-in failures and rate limits stop the request.
 An empty music account needs recommendations or liked songs on music.youtube.com,
 or an explicit seed or playlist. A rejected session is reported as a sign-in
 error rather than an empty recommendation feed.

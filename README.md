@@ -162,7 +162,9 @@ YouTube Netscape cookie export into the hidden prompt and press **Ctrl+D**.
 Plavno saves the cookies privately.
 You can also run `plavno login ytmusic < youtube-cookies.txt` in a POSIX shell.
 
-Start with `plavno --source ytmusic`.
+Start with `plavno --source ytmusic`. Plavno plays Supermix when it appears
+on YouTube Music Home and falls back to personal radio. No manual seed is needed
+for an account with recommendations or liked songs.
 `--seed` uses any saved credentials and overrides the saved seed or mix for this
 run without changing the profile. Live streams are not supported.
 With signed-in cookies, `l` toggles the track's YouTube like. Press `f` to shuffle
