@@ -1,3 +1,4 @@
+mod history;
 mod likes;
 mod mix;
 mod mood;
@@ -679,7 +680,10 @@ impl Backend for YouTube {
         self.streams.remove(&track.id);
     }
 
-    fn feedback(&mut self, _: &Track, _: Feedback, _: f64) -> Result<()> {
+    fn feedback(&mut self, track: &Track, kind: Feedback, _: f64) -> Result<()> {
+        if matches!(kind, Feedback::Listened) && self.supports_favorites() {
+            self.add_history(track)?;
+        }
         Ok(())
     }
 }

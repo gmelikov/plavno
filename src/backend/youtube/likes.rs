@@ -2,7 +2,7 @@ use super::*;
 use crate::backend::PlaybackMode;
 use sha1::Sha1;
 
-const ORIGIN: &str = "https://music.youtube.com";
+pub(super) const ORIGIN: &str = "https://music.youtube.com";
 
 fn configured(profile: &std::path::Path) -> bool {
     web::profile(profile)
@@ -10,7 +10,7 @@ fn configured(profile: &std::path::Path) -> bool {
         .is_some_and(|p| p["cookies"].is_string() || p["headers"].is_string())
 }
 
-fn client_context() -> Value {
+pub(super) fn client_context() -> Value {
     let date = time::OffsetDateTime::now_utc();
     json!({"client":{
         "clientName":"WEB_REMIX",
@@ -309,9 +309,16 @@ impl YouTube {
         }
         // yt-dlp's private jar remains the source of cookies, including rotations.
         self.api.cookie_jar_lock().clear();
-        let mut response = self
-            .api
-            .post(url)
+        let request = self.api.post(url);
+        let request = if endpoint == "player" {
+            request
+                .config()
+                .timeout_global(Some(Duration::from_secs(4)))
+                .build()
+        } else {
+            request
+        };
+        let mut response = request
             .header("Origin", ORIGIN)
             .header("X-Origin", ORIGIN)
             .header("Authorization", auth)
@@ -592,7 +599,7 @@ pub(super) mod tests {
         (base, worker)
     }
 
-    fn track(id: &str) -> Track {
+    pub(crate) fn track(id: &str) -> Track {
         Track {
             source: "ytmusic".into(),
             id: id.into(),
