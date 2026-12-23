@@ -13,7 +13,8 @@ Service integrations use unofficial APIs and depend on account access.
 | VK | Add to or remove from My Music | Account dislike or undo | None |
 | YouTube Music with sign-in | Like or unlike | Account dislike or undo | Adds listened tracks to YouTube history |
 | Spotify | Save to or remove from Liked Songs | Local only | Passes recent listens to the next radio request |
-| SoundCloud | Unavailable | Local only | Uses the latest available listened track as the next station seed |
+| SoundCloud with user OAuth | Like or unlike | Local only | Uses the latest available listened track as the next station seed |
+| Public SoundCloud | Unavailable | Local only | Uses the latest available listened track as the next station seed |
 | Public YouTube and local files | Unavailable | Local only | None |
 
 In `mixed`, each track uses its own service. Pressing `d` skips the track and
@@ -32,6 +33,18 @@ endpoint to update history. This does not download the audio again.
 Spotify and SoundCloud keep the original seed until a track qualifies.
 Restarting the wave resets the radio seed. Update `plavno-spotify` together
 with `plavno` to use the new radio behavior.
+
+Spotify and SoundCloud expose [recent Spotify plays](https://developer.spotify.com/documentation/web-api/reference/get-recently-played)
+and [recent SoundCloud plays](https://developers.soundcloud.com/docs/api/explorer/api.json)
+for reading. Plavno uses listening time to tune radio requests. It does not submit
+history entries or account dislikes to those services. Pressing `d` leaves
+an existing account like intact.
+
+For both services, `l` uses the user OAuth token in the connection profile.
+The player checks the current state before toggling and caches up to 100 ratings
+in RAM for five minutes. A rejected change leaves the last confirmed state intact.
+After an authorization error, reconnect and restart plavno. The radio remains
+available as long as playback credentials work.
 
 ## Yandex Music
 
@@ -120,6 +133,10 @@ Open a track and start playback. From an `api-v2.soundcloud.com` request, copy
 
 For public tracks, `seed` alone is enough; `client_id` is discovered automatically.
 Token or Netscape `cookies` may be needed for account access.
+[SoundCloud likes](https://developers.soundcloud.com/docs/api/guide) require a
+user `token` accepted by the public API. A cookie-only profile does not enable
+`l`. When the single-track metadata already contains your like state, plavno
+reuses it without a separate lookup.
 
 ## Spotify and YouTube Music
 

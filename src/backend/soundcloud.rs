@@ -1,3 +1,4 @@
+use super::library::{Library, Provider};
 use super::stream_cache::StreamCache;
 use super::{
     Backend, Feedback, Input, RateLimited, Track, rate_limit::HttpCooldown, web, yandex::http_agent,
@@ -16,6 +17,7 @@ struct Station {
 
 pub struct SoundCloud {
     profile: PathBuf,
+    library: Library,
     config: Option<Value>,
     http: ureq::Agent,
     cooldown: HttpCooldown,
@@ -35,6 +37,7 @@ pub struct SoundCloud {
 impl SoundCloud {
     pub fn new(profile: PathBuf) -> Self {
         Self {
+            library: Library::new(Provider::SoundCloud, &profile),
             profile,
             config: None,
             http: http_agent(false),
@@ -433,6 +436,18 @@ impl Backend for SoundCloud {
         Ok(())
     }
 
+    fn supports_favorites(&self) -> bool {
+        self.library.available()
+    }
+
+    fn favorite_state(&mut self, track: &Track) -> Result<Option<bool>> {
+        self.library.state(&track.id)
+    }
+
+    fn toggle_favorite(&mut self, track: &Track) -> Result<bool> {
+        self.library.toggle(&track.id)
+    }
+
     fn set_dislike(&mut self, track: &Track, disliked: bool) -> Result<bool> {
         if disliked
             && self
@@ -458,6 +473,15 @@ impl SoundCloud {
             metadata(&info).is_some(),
             "SoundCloud track is blocked or only available as a preview"
         );
+        // Station listings may contain a placeholder false. Only use the single-track response.
+        if self.library.available()
+            && info["id"]
+                .as_u64()
+                .is_some_and(|id| id.to_string() == track.id)
+            && let Some(liked) = info["user_favorite"].as_bool()
+        {
+            self.library.remember(&track.id, liked);
+        }
         let original = if info["downloadable"].as_bool() == Some(true)
             && info["has_downloads_left"].as_bool() == Some(true)
         {
@@ -714,6 +738,7 @@ mod tests {
         let item = json!({"id":12,"title":"Full track","genre":"Deep House","duration":120000,"policy":"ALLOW","user":{"username":"Artist"},"permalink_url":"https://soundcloud.com/artist/track"});
         let (base, server) = web::fixture_server(|base| {
             let mut media = item.clone();
+            media["user_favorite"] = json!(true);
             media["media"] = json!({"transcodings":[
                 {"url":format!("{base}low"),"preset":"mp3_128k","quality":"sq","format":{"protocol":"progressive","mime_type":"audio/mpeg"}},
                 {"url":format!("{base}high"),"preset":"aac_256k","quality":"hq","format":{"protocol":"progressive","mime_type":"audio/mp4"}},
@@ -726,12 +751,14 @@ mod tests {
                 json!({"url":"https://cdn.example/full.m4a"}).to_string(),
             ]
         });
-        let mut backend = SoundCloud::new(PathBuf::new());
+        let dir = std::env::temp_dir().join(format!("plavno-sc-liked-{}", std::process::id()));
+        let path = dir.join("soundcloud.json");
+        crate::config::save_private(&path, br#"{"seed":"https://soundcloud.com/artist/track","client_id":"test-client","token":"test-token"}"#).unwrap();
+        let mut backend = SoundCloud::new(path);
+        assert!(backend.supports_favorites());
+        assert!(!backend.supports_favorites_shuffle());
+        backend.library.use_fixture(&base);
         backend.api = base;
-        backend.client = "test-client".into();
-        backend.token = Some("test-token".into());
-        backend.config =
-            Some(json!({"seed":"https://soundcloud.com/artist/track","client_id":"test-client"}));
         let tracks = backend.start().unwrap();
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].id, "12");
@@ -750,7 +777,9 @@ mod tests {
             backend.resolve(&tracks[0]).unwrap(),
             Input::Http { .. }
         ));
+        assert_eq!(backend.favorite_state(&tracks[0]).unwrap(), Some(true));
         let requests = server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(requests.len(), 4);
         assert!(requests[0].contains("stations%2Ftrack"));
         assert!(requests.iter().all(|r| {

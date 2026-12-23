@@ -18,7 +18,7 @@ A lightweight TUI player for Linux, macOS and Windows with music streams from po
   Windows, with track information, album artwork, playback position and speed.
 - **Service waves and shuffle** — Yandex My Vibe, VK recommendations, library shuffle,
   and Wave Shuffle across connected services.
-- **Likes and dislikes** — manage favorites in Yandex, VK, YouTube Music and Spotify, exclude unwanted tracks, and undo dislikes.
+- **Likes and dislikes** — manage favorites in Yandex, VK, YouTube Music, Spotify and SoundCloud, exclude unwanted tracks, and undo dislikes.
 - **Mouse and hotkeys** — click controls, drag to seek, scroll for volume, and select track text to copy.
 - **Listening history** — search past plays by title or artist and replay tracks.
 - **RAM buffering and prefetch** — start playback while downloading; cache adjacent tracks for seeking and replay.
@@ -134,6 +134,7 @@ Run `plavno login soundcloud`, sign in through Chrome/Chromium, and choose a
 seed track when prompted. Start with `plavno --source soundcloud`.
 Use `plavno --source soundcloud --seed TRACK_URL` for a one-time public station
 or to override the saved seed for this run.
+With a user OAuth token, press `l` to like or unlike the current track.
 [Manual setup](docs/services.md#manual-soundcloud-session) also supports public track stations.
 
 ### Spotify
@@ -221,7 +222,7 @@ on Linux and macOS, modifier reporting requires the Kitty keyboard protocol
 | Home / End | Start / end of track |
 | + / - | Volume; also click beside the percentage |
 | [ / ] | Playback speed: 0.1–2x, step 0.05; click buttons or scroll over Speed |
-| l | Like / unlike in Yandex, VK or YouTube Music |
+| l | Like / unlike in Yandex, VK, YouTube Music, Spotify or SoundCloud with user OAuth |
 | d / u | Dislike and skip / undo dislike |
 | h or / | History: type to search, ↑/↓ select, Enter play |
 | s / m | Choose a service / mix service waves |

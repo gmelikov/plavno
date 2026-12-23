@@ -1,6 +1,7 @@
 // Track likes use the services' public OAuth APIs, independently of audio playback.
 use super::{Track, rate_limit::HttpCooldown, web};
 use anyhow::{Context, Result, ensure};
+use serde_json::Value;
 use std::{
     collections::VecDeque,
     path::Path,
@@ -11,6 +12,7 @@ use ureq::http::{Method, Request};
 #[derive(Clone, Copy)]
 pub(super) enum Provider {
     Spotify,
+    SoundCloud,
 }
 
 pub(super) struct Library {
@@ -33,6 +35,7 @@ impl Library {
     pub(super) fn new(provider: Provider, path: &Path) -> Self {
         let (service, base) = match provider {
             Provider::Spotify => ("Spotify library", "https://api.spotify.com/v1/me/"),
+            Provider::SoundCloud => ("SoundCloud likes", "https://api.soundcloud.com/"),
         };
         let token = web::profile(path).ok().and_then(|profile| {
             profile["token"]
@@ -108,6 +111,7 @@ impl Library {
             .context("Sign in to change favorites")?;
         let scheme = match self.provider {
             Provider::Spotify => "Bearer",
+            Provider::SoundCloud => "OAuth",
         };
         let mut request = Request::builder()
             .method(&method)
@@ -131,6 +135,9 @@ impl Library {
                 let message = match self.provider {
                     Provider::Spotify => {
                         "Spotify library access denied. Run plavno login spotify with a fresh token with user-library-read and user-library-modify"
+                    }
+                    Provider::SoundCloud => {
+                        "SoundCloud likes require a valid user OAuth token. Check your SoundCloud profile"
                     }
                 };
                 self.auth_error = Some(message);
@@ -183,6 +190,21 @@ impl Library {
                     .find(|(key, _, _)| key == id)
                     .map(|(_, liked, _)| *liked))
             }
+            Provider::SoundCloud => {
+                let urn = soundcloud_urn(id)?;
+                let item: Value = self
+                    .request(Method::GET, &format!("tracks/{urn}"))?
+                    .with_config()
+                    .limit(1024 * 1024)
+                    .read_json()
+                    .map_err(|_| anyhow::anyhow!("Invalid SoundCloud track response"))?;
+                ensure!(item["urn"] == urn, "SoundCloud returned a different track");
+                let liked = item["user_favorite"]
+                    .as_bool()
+                    .context("SoundCloud did not return your like state")?;
+                self.remember(id, liked);
+                Ok(Some(liked))
+            }
         }
     }
 
@@ -192,6 +214,10 @@ impl Library {
             .context(self.auth_error.unwrap_or("Sign in to change favorites"))?;
         let (method, path) = match self.provider {
             Provider::Spotify => (Method::PUT, format!("library?uris={}", spotify_query(id))),
+            Provider::SoundCloud => (
+                Method::POST,
+                format!("likes/tracks/{}", soundcloud_urn(id)?),
+            ),
         };
         self.request(if liked { method } else { Method::DELETE }, &path)?;
         self.remember(id, liked);
@@ -201,6 +227,14 @@ impl Library {
 
 fn spotify_query(uris: &str) -> String {
     url::form_urlencoded::byte_serialize(uris.as_bytes()).collect()
+}
+
+fn soundcloud_urn(id: &str) -> Result<String> {
+    ensure!(
+        id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u64>().is_ok_and(|n| n > 0),
+        "Invalid SoundCloud track ID"
+    );
+    Ok(format!("soundcloud:tracks:{id}"))
 }
 
 #[cfg(test)]
@@ -290,6 +324,40 @@ mod tests {
     }
 
     #[test]
+    fn soundcloud_uses_track_urn_and_rejects_unknown_state() {
+        let fixture = Fixture::new();
+        let (base, server) = web::fixture_server(|_| {
+            vec![
+                json!({"urn":"soundcloud:tracks:12","user_favorite":false}).to_string(),
+                json!({"status":"200 - OK"}).to_string(),
+                json!({"status":"200 - OK"}).to_string(),
+                json!({"urn":"soundcloud:tracks:13"}).to_string(),
+                json!({"urn":"soundcloud:tracks:99","user_favorite":true}).to_string(),
+            ]
+        });
+        let mut library = fixture.library(Provider::SoundCloud, &base);
+        assert!(library.toggle("12").unwrap());
+        assert_eq!(library.state("12").unwrap(), Some(true));
+        assert!(!library.toggle("12").unwrap());
+        assert!(library.toggle("13").is_err());
+        assert!(library.toggle("14").is_err());
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[0].starts_with("GET /tracks/soundcloud:tracks:12 "));
+        assert!(requests[1].starts_with("POST /likes/tracks/soundcloud:tracks:12 "));
+        assert!(
+            requests[1]
+                .to_ascii_lowercase()
+                .contains("content-length: 0")
+        );
+        assert!(requests[2].starts_with("DELETE /likes/tracks/soundcloud:tracks:12 "));
+        assert!(requests.iter().all(|r| {
+            r.to_ascii_lowercase()
+                .contains("authorization: oauth test-access")
+        }));
+    }
+
+    #[test]
     fn missing_permissions_do_not_retry_for_each_track_or_expose_errors() {
         let fixture = Fixture::new();
         let (base, server) = web::fixture_http_server(|_| vec![(403, "private error".into(), "")]);
@@ -362,18 +430,19 @@ mod tests {
     #[test]
     fn public_playback_and_invalid_ids_never_make_library_requests() {
         let fixture = Fixture::new();
-        let provider = Provider::Spotify;
-        let mut library = fixture.library(provider, "invalid");
-        assert!(
-            library
-                .toggle("../bad")
-                .unwrap_err()
-                .to_string()
-                .contains("Invalid")
-        );
-        let mut guest = Library::new(provider, &fixture.0.with_file_name("missing.json"));
-        assert!(!guest.available());
-        assert_eq!(guest.state(FIRST).unwrap(), None);
-        assert!(guest.toggle(FIRST).is_err());
+        for provider in [Provider::Spotify, Provider::SoundCloud] {
+            let mut library = fixture.library(provider, "invalid");
+            assert!(
+                library
+                    .toggle("../bad")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Invalid")
+            );
+            let mut guest = Library::new(provider, &fixture.0.with_file_name("missing.json"));
+            assert!(!guest.available());
+            assert_eq!(guest.state(FIRST).unwrap(), None);
+            assert!(guest.toggle(FIRST).is_err());
+        }
     }
 }

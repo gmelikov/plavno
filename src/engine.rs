@@ -1476,7 +1476,7 @@ impl Engine {
                             .upcoming
                             .front()
                             .is_some_and(|t| self.is_youtube(t))
-                            || self.track_source(&track) == "spotify";
+                            || matches!(self.track_source(&track), "spotify" | "soundcloud");
                         self.current = Some(Playing {
                             track,
                             progress: prepared.progress,
