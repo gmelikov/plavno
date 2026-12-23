@@ -588,6 +588,7 @@ impl Backend for Yandex {
         }
         let mut event = json!({"trackId": track.id});
         event["type"] = match kind {
+            Feedback::Interrupted | Feedback::Listened => return Ok(()),
             Feedback::Started => "trackStarted",
             Feedback::Finished => "trackFinished",
             Feedback::Skipped => "skip",
@@ -2081,6 +2082,9 @@ mod tests {
             backend.feedback(&replay, kind, 1.0).unwrap();
         }
         let tracks = backend.start().unwrap();
+        for kind in [Feedback::Interrupted, Feedback::Listened] {
+            backend.feedback(&tracks[0], kind, 30.0).unwrap();
+        }
         backend
             .feedback(&tracks[0], Feedback::Skipped, 0.25)
             .unwrap();

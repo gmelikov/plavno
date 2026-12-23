@@ -229,6 +229,7 @@ pub struct Engine {
     requests: Sender<Request>,
     events: Sender<Event>,
     current: Option<Playing>,
+    reported_listen: bool,
     selected: Option<Track>,
     stopped: bool,
     cancel: Arc<AtomicBool>,
@@ -432,6 +433,7 @@ impl Engine {
                 requests,
                 events: events.clone(),
                 current: None,
+                reported_listen: false,
                 selected: None,
                 stopped: false,
                 paused: false,
@@ -494,7 +496,7 @@ impl Engine {
     }
 
     pub fn start(&mut self) {
-        self.finish(Feedback::Skipped);
+        self.finish(Feedback::Interrupted);
         self.cancel_prefetch();
         self.selected = None;
         self.stopped = false;
@@ -641,7 +643,7 @@ impl Engine {
             self.prefetch = Some(pending);
             return;
         }
-        self.finish(Feedback::Skipped);
+        self.finish(Feedback::Interrupted);
         self.load(Some(track));
     }
 
@@ -658,7 +660,7 @@ impl Engine {
             self.message = "The track's source is not connected".into();
             return;
         }
-        if let Some(track) = self.finish(Feedback::Skipped) {
+        if let Some(track) = self.finish(Feedback::Interrupted) {
             self.queue.remember(track);
         }
         self.selected = None;
@@ -758,7 +760,30 @@ impl Engine {
         }
     }
 
+    fn report_listen(&mut self) {
+        if self.reported_listen || self.scrubbing.is_some() || self.seeking.is_some() {
+            return;
+        }
+        let Some(playing) = &self.current else { return };
+        let seconds = playing.listened();
+        let threshold = playing
+            .track
+            .duration
+            .filter(|d| *d > 0.0)
+            .map_or(30.0, |d| (d / 2.0).min(30.0));
+        if seconds >= threshold {
+            self.reported_listen = true;
+            self.request(Request::Feedback(
+                self.epoch,
+                playing.track.clone(),
+                Feedback::Listened,
+                seconds,
+            ));
+        }
+    }
+
     fn finish(&mut self, kind: Feedback) -> Option<Track> {
+        self.report_listen();
         self.seeking = None;
         let listened = self.scrubbing.take().map(|scrub| scrub.listened);
         self.cancel.store(true, Ordering::Relaxed);
@@ -840,7 +865,7 @@ impl Engine {
                 }
             }
             Command::Stop => {
-                if let Some(track) = self.finish(Feedback::Skipped) {
+                if let Some(track) = self.finish(Feedback::Interrupted) {
                     self.selected = Some(track);
                 }
                 self.cancel_prefetch();
@@ -863,7 +888,7 @@ impl Engine {
                     .and_then(|t| t.duration)
                     .is_some_and(|duration| position > duration)
                 {
-                    self.advance(Feedback::Skipped);
+                    self.advance(Feedback::Interrupted);
                 } else {
                     self.seek_to(position.max(0.0));
                 }
@@ -1417,6 +1442,7 @@ impl Engine {
                         if seeking.is_some() {
                             self.seek_revision += 1;
                         } else {
+                            self.reported_listen = false;
                             let entry = Entry::new(self.source, &track);
                             history::push(&mut self.history, entry.clone());
                             self.request(Request::History(self.epoch, entry));
@@ -1528,6 +1554,7 @@ impl Engine {
 
     pub fn tick(&mut self) -> Result<bool> {
         self.audio.check_output()?;
+        self.report_listen();
         if self.scrubbing.is_some() {
             return Ok(self.prepare_scrub());
         }
@@ -1553,7 +1580,7 @@ impl Engine {
                 self.request(Request::InvalidateStream(track.clone()));
             }
             self.advance(if incomplete {
-                Feedback::Skipped
+                Feedback::Interrupted
             } else {
                 Feedback::Finished
             });
@@ -1703,7 +1730,7 @@ impl Engine {
     }
 
     pub fn shutdown(&mut self) -> Receiver<()> {
-        self.finish(Feedback::Skipped);
+        self.finish(Feedback::Interrupted);
         self.cancel_prefetch();
         self.clear_cache();
         let (done, receiver) = mpsc::channel();
@@ -2298,6 +2325,66 @@ mod tests {
         });
         assert_eq!(log.lock().unwrap().more_history.len(), 3);
         assert!(log.lock().unwrap().resolved.is_empty());
+    }
+
+    #[test]
+    fn listening_uses_consumed_samples_once_across_seeks_and_interruptions() {
+        let log = Arc::new(Mutex::new(ServiceLog::default()));
+        let (mut engine, _, events) = Engine::new(Box::new(TestBackend(log.clone()))).unwrap();
+        engine.paused = true;
+        engine.start();
+        pump(&mut engine, &events, prefetch_ready);
+        engine.seek_to(45.0);
+        pump(&mut engine, &events, |e| !e.preparing);
+        engine.tick().unwrap();
+        assert!(!engine.reported_listen);
+        let playing = engine.current.as_ref().unwrap();
+        playing
+            .progress
+            .samples
+            .store(playing.samples_per_second * 10, Ordering::Relaxed);
+        engine.seek_to(1.0);
+        pump(&mut engine, &events, |e| !e.preparing);
+        let playing = engine.current.as_ref().unwrap();
+        playing
+            .progress
+            .samples
+            .store(playing.samples_per_second * 20, Ordering::Relaxed);
+        engine.tick().unwrap();
+        engine.seek_to(2.0);
+        pump(&mut engine, &events, |e| !e.preparing);
+        engine.tick().unwrap();
+        engine.next();
+        pump(&mut engine, &events, prefetch_ready);
+        let playing = engine.current.as_mut().unwrap();
+        playing.track.duration = Some(8.0);
+        playing
+            .progress
+            .samples
+            .store(playing.samples_per_second * 4, Ordering::Relaxed);
+        engine
+            .shutdown()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let log = log.lock().unwrap();
+        let listens: Vec<_> = log
+            .feedback
+            .iter()
+            .filter(|(_, _, kind, _)| matches!(kind, Feedback::Listened))
+            .map(|(id, _, _, seconds)| (id.as_str(), *seconds))
+            .collect();
+        assert_eq!(listens, [("1", 30.0), ("2", 4.0)]);
+        assert!(matches!(
+            log.feedback.last().unwrap().2,
+            Feedback::Interrupted
+        ));
+        assert_eq!(
+            log.feedback
+                .iter()
+                .filter(|(_, _, kind, _)| matches!(kind, Feedback::Skipped))
+                .count(),
+            1
+        );
     }
 
     #[test]

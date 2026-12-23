@@ -147,6 +147,9 @@ impl Input {
 #[derive(Clone, Copy)]
 pub enum Feedback {
     Started,
+    /// Once per playback, based on audio consumed, independent of seek position.
+    Listened,
+    Interrupted,
     Finished,
     Skipped,
 }
