@@ -250,8 +250,10 @@ pixel dimensions. If either is unavailable, `--cover sixel` starts with quadrant
 Hover over the album artwork: the left third plays the previous track, the center
 toggles playback, and the right third plays the next track. Click the progress bar
 to jump, or drag it for audible 2–4x scrubbing. Scroll over the bar to seek, over
-Speed to change the rate, and elsewhere to change volume. Drag over the title or
-artist and press Ctrl+C to copy (requires terminal OSC 52 support). In History and
+Speed to change the rate, and elsewhere to change volume. Drag over the title, artist or
+yellow notification and press Ctrl+C to copy (requires terminal OSC 52 support).
+Select all visible notification text to copy the entire message, including any
+clipped lines. In History and
 Sources, click to select, double-click to play, scroll to navigate, and right-click
 to close.
 

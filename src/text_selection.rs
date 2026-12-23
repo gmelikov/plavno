@@ -2,7 +2,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     buffer::Buffer,
-    layout::Rect,
+    layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
     widgets::{Paragraph, Widget, Wrap},
 };
@@ -16,7 +16,41 @@ struct Glyph {
 }
 
 #[derive(Default)]
+pub struct PlayerSelection {
+    pub track: TextSelection,
+    pub notice: TextSelection,
+}
+
+impl PlayerSelection {
+    pub fn clear(&mut self) {
+        self.track.clear();
+        self.notice.clear();
+    }
+
+    pub fn cancel_drag(&mut self) {
+        self.track.cancel_drag();
+        self.notice.cancel_drag();
+    }
+
+    pub fn range(&self) -> Option<(usize, usize)> {
+        self.track.range().or(self.notice.range())
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        self.track
+            .selected_text()
+            .or_else(|| self.notice.selected_text())
+    }
+
+    pub fn handle(&mut self, mouse: MouseEvent) -> bool {
+        // Both regions need the press to clear any previous selection.
+        self.track.handle(mouse) | self.notice.handle(mouse)
+    }
+}
+
+#[derive(Default)]
 pub struct TextSelection {
+    notice: bool,
     key: String,
     text: String,
     area: Rect,
@@ -41,7 +75,12 @@ impl TextSelection {
     }
 
     pub fn selected_text(&self) -> Option<&str> {
-        self.selected.map(|(start, end)| &self.text[start..end])
+        let (start, end) = self.selected?;
+        // A long error may be clipped to the available footer rows.
+        if self.notice && start == 0 && end == self.glyphs.last()?.bytes.1 {
+            return Some(&self.text);
+        }
+        Some(&self.text[start..end])
     }
 
     pub fn height(&self, key: &str, text: &str, width: u16, limit: u16) -> u16 {
@@ -66,11 +105,27 @@ impl TextSelection {
     }
 
     pub fn render(&mut self, key: &str, text: &str, area: Rect, buffer: &mut Buffer) -> u16 {
-        if area.is_empty() {
+        self.render_text(key, text, area, buffer, false)
+    }
+
+    pub fn render_notice(&mut self, text: &str, area: Rect, buffer: &mut Buffer) {
+        self.render_text("", text, area, buffer, true);
+    }
+
+    fn render_text(
+        &mut self,
+        key: &str,
+        text: &str,
+        area: Rect,
+        buffer: &mut Buffer,
+        notice: bool,
+    ) -> u16 {
+        if area.is_empty() || text.is_empty() {
             *self = Self::default();
             return 0;
         }
-        if self.key != key
+        if self.notice != notice
+            || self.key != key
             || self.text != text
             || self.area.x != area.x
             || self.area.y != area.y
@@ -81,10 +136,16 @@ impl TextSelection {
             })
         {
             self.clear();
+            self.notice = notice;
             self.key = key.into();
             self.text = text.into();
             let mut image = Buffer::empty(Rect::new(0, 0, area.width, area.height));
             Paragraph::new(text)
+                .alignment(if notice {
+                    Alignment::Right
+                } else {
+                    Alignment::Left
+                })
                 .wrap(Wrap { trim: true })
                 .render(image.area, &mut image);
             let height = rendered_height(&image);
@@ -99,6 +160,11 @@ impl TextSelection {
                     continue;
                 };
                 let mut x = 0;
+                if notice {
+                    while x < last && image[(x, y)].symbol().trim().is_empty() {
+                        x += 1;
+                    }
+                }
                 while x <= last {
                     let symbol = image[(x, y)].symbol();
                     while let Some(&(_, grapheme)) = source.peek() {
@@ -132,7 +198,9 @@ impl TextSelection {
         let image = self.image.as_ref().unwrap();
         let artist = text.find('\n').map_or(text.len(), |start| start + 1);
         for glyph in &self.glyphs {
-            let style = if glyph.bytes.0 < artist {
+            let style = if notice {
+                Style::default().fg(Color::Yellow)
+            } else if glyph.bytes.0 < artist {
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD)
@@ -195,7 +263,12 @@ impl TextSelection {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.clear();
                 if self.area.contains((mouse.column, mouse.row).into()) {
-                    self.anchor = self.nearest(mouse.column, mouse.row);
+                    if self.notice {
+                        let point = (mouse.column - self.area.x, mouse.row - self.area.y).into();
+                        self.anchor = self.glyphs.iter().position(|g| g.area.contains(point));
+                    } else {
+                        self.anchor = self.nearest(mouse.column, mouse.row);
+                    }
                     return self.anchor.is_some();
                 }
             }
@@ -250,6 +323,28 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    #[test]
+    fn notice_selection_copies_clipped_errors_and_ignores_padding() {
+        let area = Rect::new(2, 3, 12, 2);
+        let mut buffer = Buffer::empty(area);
+        let mut selection = PlayerSelection::default();
+        let error = "yt-dlp: ошибка загрузки длинного сообщения";
+        selection.notice.render_notice(error, area, &mut buffer);
+        let press = MouseEventKind::Down(MouseButton::Left);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+        let release = MouseEventKind::Up(MouseButton::Left);
+        assert!(!selection.handle(mouse(press, 2, 3)));
+        assert!(selection.handle(mouse(press, 7, 3)));
+        assert!(selection.handle(mouse(drag, 12, 3)));
+        assert_eq!(selection.selected_text(), Some("yt-dlp"));
+        selection.notice.render_notice(error, area, &mut buffer);
+        assert_eq!(buffer[(7, 3)].bg, Color::Cyan);
+        assert!(selection.handle(mouse(release, 13, 4)));
+        assert_eq!(selection.selected_text(), Some(error));
+        selection.notice.render_notice("Changed", area, &mut buffer);
+        assert_eq!(selection.selected_text(), None);
     }
 
     #[test]

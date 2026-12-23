@@ -363,6 +363,34 @@ fn check_title_selection(args: &[&str]) {
 }
 
 #[test]
+fn tui_copies_yellow_notice_without_replacing_it_or_quitting() {
+    let (mut fixture, mut master) = spawn_player(&[]);
+    let mut output = Vec::new();
+    read_until(&mut master, &mut output, |bytes| {
+        screen_text(bytes).contains("Playing")
+    });
+    master.write_all(b" v").unwrap();
+    let message = "Wave visualization disabled";
+    read_until(&mut master, &mut output, |bytes| {
+        label_position(bytes, message).is_some()
+    });
+    let (row, first) = label_position(&output, message).unwrap();
+    let row = row + 1;
+    let last = first + message.len() - 1;
+    write!(master, "\x1b[<0;{first};{row}M\x1b[<32;{last};{row}M").unwrap();
+    read_until(&mut master, &mut output, |bytes| {
+        screen_text(bytes).contains("Ctrl+C")
+    });
+    write!(master, "\x1b[<0;{last};{row}m\x03").unwrap();
+    let clipboard = b"\x1b]52;c;V2F2ZSB2aXN1YWxpemF0aW9uIGRpc2FibGVk\x1b\\";
+    read_until(&mut master, &mut output, |bytes| {
+        bytes.windows(clipboard.len()).any(|w| w == clipboard)
+    });
+    assert!(screen_text(&output).contains(message));
+    assert!(fixture.child.try_wait().unwrap().is_none());
+}
+
+#[test]
 fn tui_mouse_selection_copies_title_and_ctrl_c_quits_after_clearing_it() {
     check_title_selection(&[]);
 }

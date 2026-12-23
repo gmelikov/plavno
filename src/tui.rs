@@ -9,7 +9,7 @@ use crate::{
     history_view::{Action, HistoryView},
     source_view::{self, SourceView},
     terminal_backend::TerminalBackend,
-    text_selection::{self, TextSelection},
+    text_selection::{self, PlayerSelection},
     visualization::{Mode, Options, Renderer, Visualization},
     wave::FRAME_INTERVAL,
 };
@@ -33,7 +33,7 @@ use ratatui::{
     layout::{Constraint, Layout, Margin, Rect},
     style::{Color, Style},
     text::Line,
-    widgets::{Block, BorderType, Paragraph, Widget, Wrap},
+    widgets::{Block, BorderType, Widget},
 };
 use std::{
     sync::{
@@ -244,7 +244,7 @@ pub fn run(
     let mut last_draw = Instant::now();
     let mut last_media_controls = Instant::now();
     let mut controls = Controls::default();
-    let mut selection = TextSelection::default();
+    let mut selection = PlayerSelection::default();
     let mut view = if engine.services.iter().any(|service| service.available) {
         View::Player
     } else {
@@ -313,7 +313,7 @@ pub fn run(
             let completed = terminal.draw(|frame| {
                 if view.draw(frame) {
                     controls.reset();
-                    selection = TextSelection::default();
+                    selection = PlayerSelection::default();
                 } else {
                     dance_area = draw(
                         frame,
@@ -469,7 +469,10 @@ pub fn run(
                                     && let Some(text) = selection.selected_text()
                                 {
                                     text_selection::copy_to_clipboard(std::io::stdout(), text)?;
-                                    engine.message = "Selection sent to terminal clipboard".into();
+                                    if selection.notice.range().is_none() {
+                                        engine.message =
+                                            "Selection sent to terminal clipboard".into();
+                                    }
                                     dirty = true;
                                     scene = None;
                                     continue;
@@ -732,7 +735,7 @@ fn draw(
     visual: Option<&Visualization>,
     artwork: &mut Artwork,
     controls: &mut Controls,
-    selection: &mut TextSelection,
+    selection: &mut PlayerSelection,
     scene: &mut Option<Scene>,
 ) -> Option<Rect> {
     let playback = playback_state(engine);
@@ -798,7 +801,7 @@ fn build_scene(
     visual: Option<&Visualization>,
     artwork: &mut Artwork,
     controls: &mut Controls,
-    selection: &mut TextSelection,
+    selection: &mut PlayerSelection,
     playback: &'static str,
 ) -> Scene {
     controls.sync_track(engine);
@@ -809,7 +812,7 @@ fn build_scene(
     let quality = engine.quality().unwrap_or_default();
     let volume = format!("Volume: {:.0}%", engine.volume * 100.0);
     let speed = format!("Speed: {:.2}x", engine.speed);
-    let status = if selection.range().is_some() {
+    let status = if selection.track.range().is_some() {
         format!("{playback} · Ctrl+C copy · Esc clear")
     } else {
         playback.to_owned()
@@ -902,7 +905,9 @@ fn build_scene(
         details.height.saturating_sub(footer_rows),
     );
     let text_height = track_text.as_ref().map_or(0, |(key, text)| {
-        selection.height(key, text, identity.width, identity.height)
+        selection
+            .track
+            .height(key, text, identity.width, identity.height)
     });
     let dance_top = (identity.y + text_height)
         .max(frame.area().y + frame.area().height / 2 + 1)
@@ -922,15 +927,39 @@ fn build_scene(
         engine,
     );
     if let Some((key, text)) = track_text {
-        selection.render(&key, &text, identity, frame.buffer_mut());
+        selection
+            .track
+            .render(&key, &text, identity, frame.buffer_mut());
     } else {
-        *selection = TextSelection::default();
+        selection.track = Default::default();
     }
     let style = Style::default().fg(Color::Gray);
     let settings_width =
         (volume.width() + speed.width() + CACHE_PREFIX.len() + CACHE_AMOUNT_WIDTH + 15)
             .min(usize::from(content.width)) as u16;
     let mut cache_amount = Rect::default();
+    if footer_rows >= 2 {
+        let width = notice_width.min(content.width);
+        selection.notice.render_notice(
+            engine.message.as_str(),
+            Rect::new(
+                content.right() - width,
+                details.bottom() - footer_rows,
+                width,
+                notice_rows,
+            ),
+            frame.buffer_mut(),
+        );
+    } else {
+        selection.notice = Default::default();
+    }
+    // Show the hint only after validating the selection against the new message.
+    // Keep its layout independent of the hint so dragging never reflows the text.
+    let status = if selection.notice.range().is_some() {
+        "Ctrl+C"
+    } else {
+        &status
+    };
     if footer_rows > 0 {
         let status_width = status
             .width()
@@ -980,17 +1009,6 @@ fn build_scene(
             Line::from(quality).style(style),
             Rect::new(content.x, details.bottom() - 1, quality_width, 1),
         );
-        let width = notice_width.min(content.width);
-        overlay_notice(
-            engine.message.as_str(),
-            Rect::new(
-                content.right() - width,
-                details.bottom() - footer_rows,
-                width,
-                notice_rows,
-            ),
-            frame.buffer_mut(),
-        );
     }
     controls.seek = rows[1];
     controls.draw(frame, rows[2], engine, visual.map(|visual| visual.mode));
@@ -1034,26 +1052,6 @@ fn overlay_progress(ratio: f64, label: &str, area: Rect, buffer: &mut Buffer) {
             Rect::new(area.x + (area.width - width) / 2, area.y, width, 1),
             buffer,
         );
-}
-
-fn overlay_notice(text: &str, area: Rect, buffer: &mut Buffer) {
-    if text.is_empty() || area.is_empty() {
-        return;
-    }
-    let mut image = Buffer::empty(Rect::new(0, 0, area.width, area.height));
-    Paragraph::new(text)
-        .wrap(Wrap { trim: true })
-        .alignment(ratatui::layout::Alignment::Right)
-        .render(image.area, &mut image);
-    for y in 0..area.height {
-        if let Some(first) = (0..area.width).find(|&x| !image[(x, y)].symbol().trim().is_empty()) {
-            for x in first..area.width {
-                buffer[(area.x + x, area.y + y)]
-                    .set_symbol(image[(x, y)].symbol())
-                    .set_fg(Color::Yellow);
-            }
-        }
-    }
 }
 
 fn clock(seconds: f64) -> String {
@@ -1113,7 +1111,9 @@ mod tests {
                 .set_fg(Color::Magenta)
                 .set_bg(Color::Rgb(12, 24, 36));
         }
-        overlay_notice("Like failed: offline", area, &mut buffer);
+        PlayerSelection::default()
+            .notice
+            .render_notice("Like failed: offline", area, &mut buffer);
         let first: String = (0..area.width)
             .map(|x| buffer[(area.x + x, area.y)].symbol())
             .collect();
