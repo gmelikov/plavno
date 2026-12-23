@@ -30,7 +30,18 @@ once per playback after 30 seconds of audio or half the track, whichever comes
 first. Pausing, preloading, scrubbing and jumping ahead add no listening time.
 Signed-in YouTube playback uses the player response and its playback tracking
 endpoint to update history. This does not download the audio again.
-Spotify and SoundCloud keep the original seed until a track qualifies.
+
+In radio mode a confirmed like or dislike refreshes upcoming recommendations.
+Plavno keeps the next track and its pending download. A dislike skips to that
+track immediately. Rapid ratings are grouped per service, and an empty or
+failed response leaves the old queue available. In mixed mode only tracks
+from the rated service are replaced. Favorites and fixed playlists keep
+their order.
+
+Yandex and VK request another batch. YouTube Music reloads the personal mix
+from Home, leaving explicit seeds and mood playlists alone. Spotify and
+SoundCloud can use a liked track as the next radio seed before it qualifies
+as a listen. Their local dislikes also trigger a new radio request.
 Restarting the wave resets the radio seed. Update `plavno-spotify` together
 with `plavno` to use the new radio behavior.
 

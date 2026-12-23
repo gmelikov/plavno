@@ -274,6 +274,17 @@ pub trait Backend: Send {
         self.start()
     }
     fn more(&mut self, history: &[String]) -> Result<Vec<Track>>;
+    /// Fetch recommendations after a rating without restarting playback or its session.
+    /// In mixed mode only the requested number of slots go to the player.
+    fn refresh_wave(
+        &mut self,
+        _track: &Track,
+        _liked: bool,
+        history: &[String],
+        _slots: usize,
+    ) -> Result<Vec<Track>> {
+        self.more(history)
+    }
     fn resolve(&mut self, track: &Track) -> Result<Input>;
     fn resolve_cancellable(
         &mut self,

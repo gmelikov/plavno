@@ -239,6 +239,36 @@ mod tests {
     }
 
     #[test]
+    fn rating_refetches_home_and_failed_refresh_keeps_the_continuation() {
+        let fixture = Fixture::new();
+        let mut youtube = account(&fixture).with_seed(None);
+        let (base, worker) = server(vec![
+            (200, home()),
+            (200, first()),
+            (200, home()),
+            (200, first()),
+            (503, json!({})),
+            (
+                200,
+                json!({"continuationContents":{"playlistPanelContinuation":{"contents":[song("9EcDe6qS0Xc")]}}}),
+            ),
+        ]);
+        youtube.api_base = Some(base);
+        let first = youtube.start().unwrap().remove(0);
+        let batch = youtube
+            .refresh_wave(&first, true, std::slice::from_ref(&first.id), 1)
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert!(youtube.refresh_wave(&first, false, &[], 1).is_err());
+        assert_eq!(youtube.more(&[]).unwrap()[0].id, "9EcDe6qS0Xc");
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 6);
+        assert!(requests[2].starts_with("POST /browse?"));
+        assert!(requests[5].contains("continuation=page%3D"));
+        assert!(fixture.calls().is_empty());
+    }
+
+    #[test]
     fn empty_mix_reuses_home_for_rdmm() {
         let fixture = Fixture::new();
         let mut youtube = account(&fixture).with_seed(None);

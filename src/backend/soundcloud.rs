@@ -408,6 +408,23 @@ impl Backend for SoundCloud {
     fn more(&mut self, history: &[String]) -> Result<Vec<Track>> {
         self.wave(history)
     }
+    fn refresh_wave(
+        &mut self,
+        track: &Track,
+        liked: bool,
+        history: &[String],
+        _: usize,
+    ) -> Result<Vec<Track>> {
+        let previous = (self.played_seed.clone(), self.station.take());
+        if liked && let Some(link) = self.links.iter().find(|(id, _)| id == &track.id) {
+            self.played_seed = Some(link.clone());
+        }
+        let result = self.wave(history);
+        if !matches!(&result, Ok(batch) if !batch.is_empty()) {
+            (self.played_seed, self.station) = previous;
+        }
+        result
+    }
     fn resolve(&mut self, track: &Track) -> Result<Input> {
         if let Some(input) = self.streams.get(&track.id) {
             return Ok(input);
@@ -663,6 +680,40 @@ mod tests {
         assert!(requests[3].contains("offset=40"));
         assert!(requests[2].starts_with("GET /stations/soundcloud:track-stations:12/tracks?"));
         assert!(requests[2].contains("offset=2%2B3") && !requests[2].contains("other"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn early_like_changes_station_without_waiting_for_a_listen() {
+        let directory =
+            std::env::temp_dir().join(format!("plavno-sc-refresh-{}", std::process::id()));
+        let path = directory.join("soundcloud.json");
+        crate::config::save_private(
+            &path,
+            br#"{"client_id":"fixture","seed":"https://soundcloud.com/artist/song"}"#,
+        )
+        .unwrap();
+        let (base, server) = web::fixture_server(|_| {
+            vec![
+                json!({"id":"soundcloud:track-stations:12"}).to_string(),
+                json!({"collection":[{
+                    "id":12,"title":"First","permalink_url":"https://soundcloud.com/artist/liked"
+                }]})
+                .to_string(),
+                json!({"id":"soundcloud:track-stations:13"}).to_string(),
+                json!({"collection":[{"id":13,"title":"Next"}]}).to_string(),
+            ]
+        });
+        let mut backend = SoundCloud::new(path);
+        backend.api = base;
+        let liked = backend.start().unwrap().remove(0);
+        let batch = backend
+            .refresh_wave(&liked, true, &["12".into()], 1)
+            .unwrap();
+        assert_eq!(batch[0].id, "13");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[2].contains("%2Fartist%2Fliked"));
         std::fs::remove_dir_all(directory).unwrap();
     }
 

@@ -1,3 +1,4 @@
+mod refresh;
 use crate::{
     audio::{Audio, CachedAudio, Levels, Prepared, Progress},
     backend::{Backend, Feedback, PlaybackMode, Service, Track, WaveStyle},
@@ -27,6 +28,7 @@ pub enum Event {
     InputError,
     Batch(u64, Result<Vec<Track>>),
     WaveUpdated(u64),
+    Refreshed(u64, Track, Result<Vec<Track>>),
     Prepared(u64, u64, Track, Result<Box<Prepared>>),
     Cached(u64, u64, Track, Arc<CachedAudio>),
     Warmed(u64, Track, Arc<AtomicBool>, Result<Arc<CachedAudio>>),
@@ -54,6 +56,7 @@ pub enum Command {
 enum Request {
     Start(u64, String, PlaybackMode, WaveStyle),
     More(u64, Vec<String>),
+    Refresh(u64, Track, bool, Vec<String>, usize),
     Resolve(u64, u64, Track, Arc<AtomicBool>),
     Warm(u64, Track, Arc<AtomicBool>),
     InvalidateStream(Track),
@@ -244,6 +247,7 @@ pub struct Engine {
     pub seek_revision: u64,
     prefetch: Option<Prefetch>,
     batch_pending: bool,
+    refreshes: HashMap<String, refresh::Refresh>,
     exhausted: bool,
     filtered_batches: u8,
     preparing: bool,
@@ -286,6 +290,10 @@ impl Engine {
                     let event = match request {
                         Request::Start(epoch, source, mode, style) => {
                             Event::Batch(epoch, backend.start_with_style(&source, mode, style))
+                        }
+                        Request::Refresh(epoch, track, liked, history, slots) => {
+                            let result = backend.refresh_wave(&track, liked, &history, slots);
+                            Event::Refreshed(epoch, track, result)
                         }
                         Request::More(epoch, history) => {
                             Event::Batch(epoch, backend.more(&history))
@@ -464,6 +472,7 @@ impl Engine {
                 seek_revision: 0,
                 prefetch: None,
                 batch_pending: false,
+                refreshes: HashMap::new(),
                 exhausted: false,
                 filtered_batches: 0,
                 preparing: false,
@@ -511,6 +520,7 @@ impl Engine {
         self.trim_cache();
         self.like_pending = false;
         self.seen.clear();
+        self.refreshes.clear();
         self.exhausted = false;
         self.filtered_batches = 0;
         self.preparing = false;
@@ -743,6 +753,9 @@ impl Engine {
         self.evict(&track);
         self.trim_cache();
         // Submit the rating before play_next can request another recommendation batch.
+        if !self.queue.upcoming.is_empty() {
+            self.schedule_refresh(&entry.track, false);
+        }
         self.request(Request::SetDislike(entry.track, true));
         if self.stopped {
             self.selected = self.queue.next(None);
@@ -763,6 +776,7 @@ impl Engine {
                 self.exhausted = false;
                 self.filtered_batches = 0;
                 self.message = format!("Dislike undone: {}", entry.track.title);
+                self.cancel_refresh(&entry.track);
                 self.request(Request::SetDislike(entry.track, false));
             }
             Ok(None) => self.message = "No dislike to undo".into(),
@@ -1157,6 +1171,9 @@ impl Engine {
             self.cancel_prefetch();
             return;
         };
+        if self.defer_prefetch(&track) && self.prefetch.is_none() {
+            return;
+        }
         if self.prefetch.as_ref().is_some_and(|p| p.matches(&track)) {
             return;
         }
@@ -1250,6 +1267,9 @@ impl Engine {
     }
 
     fn more(&mut self) {
+        if !self.refreshes.is_empty() && self.current.is_some() {
+            return;
+        }
         if !self.batch_pending {
             self.batch_pending = true;
             self.request(Request::More(
@@ -1344,6 +1364,9 @@ impl Engine {
                 }
             }
             Event::Control(command) => self.control(command),
+            Event::Refreshed(epoch, track, result) if epoch == self.epoch => {
+                self.refreshed(&track, result);
+            }
             Event::WaveUpdated(epoch) if epoch == self.epoch && self.exhausted => {
                 self.exhausted = false;
                 if !self.stopped && self.queue.upcoming.len() < 2 {
@@ -1536,6 +1559,13 @@ impl Engine {
                             }
                         }
                         if changed {
+                            if !self.dislikes.contains(self.source, &track) {
+                                if liked {
+                                    self.schedule_refresh(&track, true);
+                                } else {
+                                    self.cancel_refresh(&track);
+                                }
+                            }
                             self.message = if liked {
                                 format!("♥ Added to favorites: {}", track.title)
                             } else {
@@ -1550,6 +1580,9 @@ impl Engine {
             Event::Dislike(track, disliked, result)
                 if self.dislikes.contains(self.source, &track) == disliked =>
             {
+                if disliked {
+                    self.confirm_dislike(&track, &result);
+                }
                 let action = if disliked {
                     "Disliked"
                 } else {
@@ -1571,6 +1604,7 @@ impl Engine {
 
     pub fn tick(&mut self) -> Result<bool> {
         self.audio.check_output()?;
+        self.refresh_due(Instant::now());
         self.report_listen();
         if self.scrubbing.is_some() {
             return Ok(self.prepare_scrub());
@@ -2348,6 +2382,196 @@ mod tests {
         });
         assert_eq!(log.lock().unwrap().more_history.len(), 3);
         assert!(log.lock().unwrap().resolved.is_empty());
+    }
+
+    #[test]
+    fn confirmed_like_replaces_only_the_unprepared_tail_once() {
+        let log = Arc::new(Mutex::new(ServiceLog {
+            more_batches: VecDeque::from([vec![track(1), track(2), track(4), track(4), track(5)]]),
+            ..ServiceLog::default()
+        }));
+        let (mut engine, _, events) = Engine::new(Box::new(TestBackend(log.clone()))).unwrap();
+        engine.paused = true;
+        engine.start();
+        pump(&mut engine, &events, prefetch_ready);
+        let pending = engine.prefetch.as_ref().unwrap().cancel.clone();
+        let playback = engine.playback_id();
+        engine.like();
+        pump(&mut engine, &events, |e| !e.like_pending);
+        engine.refresh_due(Instant::now());
+        assert!(!engine.batch_pending);
+        engine.refresh_due(Instant::now() + Duration::from_secs(1));
+        pump(&mut engine, &events, |e| !e.batch_pending);
+        assert!(Arc::ptr_eq(
+            &pending,
+            &engine.prefetch.as_ref().unwrap().cancel
+        ));
+        assert_eq!(playback, engine.playback_id());
+        assert_eq!(
+            engine
+                .queue
+                .upcoming
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["2", "4", "5"]
+        );
+        assert!(!engine.seen.iter().any(|id| id == "3"));
+        let log = log.lock().unwrap();
+        assert_eq!(log.more_history, [["1", "2"]]);
+        assert_eq!(log.resolved.len(), 2);
+    }
+
+    #[test]
+    fn dislike_promotes_cached_track_and_prefetches_fresh_recommendation() {
+        let log = Arc::new(Mutex::new(ServiceLog {
+            more_batches: VecDeque::from([vec![track(4), track(5)]]),
+            ..ServiceLog::default()
+        }));
+        let (mut engine, _, events) = Engine::new(Box::new(TestBackend(log.clone()))).unwrap();
+        engine.paused = true;
+        engine.start();
+        pump(&mut engine, &events, prefetch_ready);
+        engine.dislike();
+        assert_eq!(engine.track().unwrap().id, "2");
+        pump(&mut engine, &events, |e| e.message.contains("synced"));
+        assert!(engine.prefetch.is_none());
+        engine.refresh_due(Instant::now() + Duration::from_secs(1));
+        pump(&mut engine, &events, prefetch_ready);
+        assert_eq!(engine.prefetch.as_ref().unwrap().track.id, "4");
+        let log = log.lock().unwrap();
+        assert_eq!(log.more_history, [["1", "2"]]);
+        assert_eq!(
+            log.resolved
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2", "4"]
+        );
+    }
+
+    #[test]
+    fn rapid_ratings_coalesce_and_empty_refresh_preserves_old_queue() {
+        let log = Arc::new(Mutex::new(ServiceLog::default()));
+        let (mut engine, _, events) = Engine::new(Box::new(TestBackend(log.clone()))).unwrap();
+        engine.paused = true;
+        engine.start();
+        pump(&mut engine, &events, prefetch_ready);
+        engine.like();
+        engine.dislike();
+        pump(&mut engine, &events, |e| e.message.contains("synced"));
+        engine.refresh_due(Instant::now() + Duration::from_secs(1));
+        pump(&mut engine, &events, prefetch_ready);
+        assert_eq!(engine.prefetch.as_ref().unwrap().track.id, "3");
+        assert_eq!(log.lock().unwrap().more_history.len(), 1);
+        assert!(engine.refreshes.is_empty());
+    }
+
+    #[test]
+    fn failed_refresh_keeps_the_tail_and_favorites_do_not_refresh() {
+        let log = Arc::new(Mutex::new(ServiceLog::default()));
+        let (mut engine, _, _events) = Engine::new(Box::new(TestBackend(log))).unwrap();
+        engine.queue.upcoming = [track(2), track(3)].into();
+        engine.mode = PlaybackMode::FavoritesShuffle;
+        engine.schedule_refresh(&track(1), true);
+        assert!(engine.refreshes.is_empty());
+        engine.mode = PlaybackMode::MyVibe;
+        engine.schedule_refresh(&track(1), true);
+        engine.refresh_due(Instant::now() + Duration::from_secs(1));
+        engine.handle(Event::Refreshed(
+            engine.epoch,
+            track(1),
+            Err(anyhow::anyhow!("offline")),
+        ));
+        assert!(engine.message.contains("offline"));
+        assert!(!engine.batch_pending);
+        assert_eq!(
+            engine
+                .queue
+                .upcoming
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["2", "3"]
+        );
+    }
+
+    #[test]
+    fn switching_while_refresh_is_in_flight_preserves_new_prefetch() {
+        let log = Arc::new(Mutex::new(ServiceLog {
+            more_batches: VecDeque::from([vec![track(3), track(4), track(5)]]),
+            ..ServiceLog::default()
+        }));
+        let (mut engine, _, events) = Engine::new(Box::new(TestBackend(log.clone()))).unwrap();
+        engine.paused = true;
+        engine.start();
+        pump(&mut engine, &events, prefetch_ready);
+        engine.like();
+        pump(&mut engine, &events, |e| !e.like_pending);
+        engine.refresh_due(Instant::now() + Duration::from_secs(1));
+        assert!(engine.batch_pending);
+        engine.next();
+        let pending = engine.prefetch.as_ref().unwrap().cancel.clone();
+        pump(&mut engine, &events, |e| {
+            !e.batch_pending && prefetch_ready(e)
+        });
+        assert_eq!(engine.track().unwrap().id, "2");
+        assert!(Arc::ptr_eq(
+            &pending,
+            &engine.prefetch.as_ref().unwrap().cancel
+        ));
+        assert_eq!(
+            engine
+                .queue
+                .upcoming
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["3", "4", "5"]
+        );
+        assert_eq!(log.lock().unwrap().more_history.len(), 1);
+    }
+
+    #[test]
+    fn mixed_refresh_leaves_other_sources_in_place_and_ignores_stale_results() {
+        let log = Arc::new(Mutex::new(ServiceLog::default()));
+        let (mut engine, _, _events) = Engine::new(Box::new(TestBackend(log))).unwrap();
+        engine.source = "mixed";
+        let tagged = |id, source: &str| Track {
+            source: source.into(),
+            ..track(id)
+        };
+        engine.queue.upcoming = [
+            tagged(2, "Test"),
+            tagged(3, "vk"),
+            tagged(4, "Test"),
+            tagged(5, "vk"),
+        ]
+        .into();
+        engine.seen = engine.queue.upcoming.iter().map(Track::cache_key).collect();
+        let rated = tagged(1, "Test");
+        engine.schedule_refresh(&rated, true);
+        engine.refresh_due(Instant::now() + Duration::from_secs(1));
+        engine.handle(Event::Refreshed(
+            engine.epoch + 1,
+            rated.clone(),
+            Ok(vec![tagged(7, "Test")]),
+        ));
+        assert!(engine.batch_pending);
+        engine.handle(Event::Refreshed(
+            engine.epoch,
+            rated,
+            Ok(vec![tagged(6, "Test")]),
+        ));
+        assert_eq!(
+            engine
+                .queue
+                .upcoming
+                .iter()
+                .map(Track::cache_key)
+                .collect::<Vec<_>>(),
+            ["Test:2", "vk:3", "Test:6", "vk:5"]
+        );
     }
 
     #[test]

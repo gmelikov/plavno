@@ -341,6 +341,38 @@ impl Backend for Multi {
         Self::tag(source, &mut tracks);
         Ok(tracks)
     }
+    fn refresh_wave(
+        &mut self,
+        track: &Track,
+        liked: bool,
+        history: &[String],
+        slots: usize,
+    ) -> Result<Vec<Track>> {
+        let key = self.source(track).to_owned();
+        let mixed = self.selected == "mixed";
+        ensure!(mixed || key == self.selected, "Inactive radio source");
+        let slot = self.slot(&key)?;
+        if let Some(limit) = &slot.cooldown
+            && limit.active()
+        {
+            return Err(limit.clone().into());
+        }
+        let prefix = format!("{key}:");
+        let history: Vec<_> = history
+            .iter()
+            .filter_map(|id| id.strip_prefix(&prefix).map(str::to_owned))
+            .collect();
+        let mut batch = slot.backend.refresh_wave(track, liked, &history, slots)?;
+        Self::tag(&key, &mut batch);
+        let mut seen: HashSet<_> = history.into_iter().collect();
+        batch.retain(|t| seen.insert(t.id.clone()));
+        if mixed && !batch.is_empty() {
+            slot.queue = batch.split_off(slots.min(batch.len())).into();
+            slot.failed = false;
+            slot.started = true;
+        }
+        Ok(batch)
+    }
     fn resolve(&mut self, track: &Track) -> Result<Input> {
         let key = self.source(track).to_owned();
         self.slot(&key)?.backend.resolve(track)
@@ -443,6 +475,21 @@ mod tests {
                 .push(format!("{}:more:{}", self.key, history.join(",")));
             Ok(vec![])
         }
+        fn refresh_wave(
+            &mut self,
+            track: &Track,
+            _: bool,
+            history: &[String],
+            _: usize,
+        ) -> Result<Vec<Track>> {
+            self.more(history)?;
+            Ok(["1", "2", "3"]
+                .map(|id| Track {
+                    id: id.into(),
+                    ..track.clone()
+                })
+                .into())
+        }
         fn resolve(&mut self, track: &Track) -> Result<Input> {
             self.calls
                 .lock()
@@ -498,6 +545,44 @@ mod tests {
             calls,
         )
     }
+    #[test]
+    fn refresh_only_replaces_the_rated_services_reserve() {
+        let (mut multi, calls) = setup(false);
+        let tracks = multi.start().unwrap();
+        let rated = tracks.iter().find(|t| t.source == "yandex").unwrap();
+        for t in &tracks {
+            multi.slot(&t.source).unwrap().queue.push_back(t.clone());
+        }
+        calls.lock().unwrap().clear();
+        let batch = multi
+            .refresh_wave(rated, true, &["yandex:1".into(), "spotify:2".into()], 1)
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].cache_key(), "yandex:2");
+        assert_eq!(
+            multi.slot("yandex").unwrap().queue[0].cache_key(),
+            "yandex:3"
+        );
+        assert_eq!(
+            multi.slot("spotify").unwrap().queue[0].cache_key(),
+            "spotify:1"
+        );
+        assert_eq!(*calls.lock().unwrap(), ["yandex:more:1"]);
+        let empty = multi
+            .refresh_wave(
+                rated,
+                true,
+                &["yandex:1".into(), "yandex:2".into(), "yandex:3".into()],
+                1,
+            )
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(
+            multi.slot("yandex").unwrap().queue[0].cache_key(),
+            "yandex:3"
+        );
+    }
+
     #[test]
     fn mixed_preserves_provider_identity_and_routes_every_track_operation() {
         let (mut multi, calls) = setup(false);

@@ -628,6 +628,28 @@ impl Backend for YouTube {
             self.wave(history)
         }
     }
+    fn refresh_wave(
+        &mut self,
+        _: &Track,
+        _: bool,
+        history: &[String],
+        _: usize,
+    ) -> Result<Vec<Track>> {
+        if self.style != WaveStyle::Balanced
+            || !self.session()?.personal
+            || self.session()?.favorites.is_some()
+        {
+            return Ok(Vec::new());
+        }
+        let session = self.session.as_mut().unwrap();
+        let previous = (session.radio.take(), session.mix.take());
+        let result = self.wave(history);
+        if !matches!(&result, Ok(batch) if !batch.is_empty()) {
+            let session = self.session.as_mut().unwrap();
+            (session.radio, session.mix) = previous;
+        }
+        result
+    }
     fn resolve(&mut self, track: &Track) -> Result<Input> {
         self.resolve_cancellable(track, &AtomicBool::new(false))
     }

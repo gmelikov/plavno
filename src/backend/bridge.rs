@@ -122,6 +122,14 @@ impl Bridge {
         self
     }
 
+    fn recommendations(&mut self, history: &[String], liked: Option<&Track>) -> Result<Vec<Track>> {
+        let mut tracks: Vec<Track> = serde_json::from_value(self.call("more", liked, history)?)
+            .context("Invalid wave tracks")?;
+        sanitize_covers(&mut tracks);
+        self.library.spotify_batch(&tracks);
+        Ok(tracks)
+    }
+
     fn command(&self) -> (PathBuf, Vec<String>) {
         let (name, variable) = ("plavno-spotify", "PLAVNO_SPOTIFY_HELPER");
         (
@@ -207,11 +215,16 @@ impl Backend for Bridge {
         Ok(tracks)
     }
     fn more(&mut self, history: &[String]) -> Result<Vec<Track>> {
-        let mut tracks: Vec<Track> = serde_json::from_value(self.call("more", None, history)?)
-            .context("Invalid wave tracks")?;
-        sanitize_covers(&mut tracks);
-        self.library.spotify_batch(&tracks);
-        Ok(tracks)
+        self.recommendations(history, None)
+    }
+    fn refresh_wave(
+        &mut self,
+        track: &Track,
+        liked: bool,
+        history: &[String],
+        _: usize,
+    ) -> Result<Vec<Track>> {
+        self.recommendations(history, liked.then_some(track))
     }
     fn resolve(&mut self, track: &Track) -> Result<Input> {
         if let Some(input) = self.streams.get(&track.id) {

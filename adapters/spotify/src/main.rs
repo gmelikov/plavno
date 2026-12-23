@@ -138,7 +138,12 @@ impl Spotify {
         Ok(Self { session, seed })
     }
 
-    async fn wave(&self, history: &[String], played: &[&str]) -> Result<Value> {
+    async fn wave(
+        &self,
+        history: &[String],
+        played: &[&str],
+        liked: Option<&str>,
+    ) -> Result<Value> {
         let previous: Vec<_> = played
             .iter()
             .filter_map(|s| SpotifyUri::from_uri(s).ok())
@@ -155,7 +160,7 @@ impl Spotify {
             .spclient()
             .get_apollo_station(
                 "tracks",
-                radio_seed(&self.seed, played),
+                radio_seed(&self.seed, played, liked),
                 Some(20),
                 previous,
                 true,
@@ -244,11 +249,10 @@ impl Spotify {
     }
 }
 
-fn radio_seed<'a>(initial: &'a str, played: &[&'a str]) -> &'a str {
-    played
-        .iter()
-        .rev()
-        .copied()
+fn radio_seed<'a>(initial: &'a str, played: &[&'a str], liked: Option<&'a str>) -> &'a str {
+    liked
+        .into_iter()
+        .chain(played.iter().rev().copied())
         .find(|uri| matches!(SpotifyUri::from_uri(uri), Ok(SpotifyUri::Track { .. })))
         .unwrap_or(initial)
 }
@@ -318,7 +322,9 @@ async fn handle(adapter: &mut Option<Spotify>, request: &Value) -> Result<Value>
                 .flatten()
                 .filter_map(Value::as_str)
                 .collect();
-            spotify.wave(&history, &played).await
+            spotify
+                .wave(&history, &played, request["track"]["id"].as_str())
+                .await
         }
         Some("resolve") => {
             spotify
@@ -440,11 +446,13 @@ mod tests {
     fn radio_uses_the_most_recent_played_track_or_the_initial_seed() {
         let initial = "spotify:track:0000000000000000000001";
         let last = "spotify:track:0000000000000000000002";
-        assert_eq!(radio_seed(initial, &[]), initial);
+        assert_eq!(radio_seed(initial, &[], None), initial);
+        assert_eq!(radio_seed(initial, &[last], Some(initial)), initial);
         assert_eq!(
             radio_seed(
                 initial,
-                &[initial, last, "spotify:album:0000000000000000000003"]
+                &[initial, last, "spotify:album:0000000000000000000003"],
+                None
             ),
             last
         );
