@@ -5,6 +5,34 @@ Connection profiles are saved with permissions 0600 in `~/.config/plavno`
 keep cookie files private with `chmod 600 FILE`. Restart plavno after profile changes.
 Service integrations use unofficial APIs and depend on account access.
 
+## Service feedback
+
+| Source | `l` | `d` and `u` | Playback events sent by plavno |
+| --- | --- | --- | --- |
+| Yandex Music | Like or unlike | Account dislike or undo | My Vibe sends radio start, track start, skip and finish. Skip and finish include seconds played. |
+| VK | Add to or remove from My Music | Account dislike or undo | None |
+| YouTube Music with sign-in | Like or unlike | Account dislike or undo | Adds listened tracks to YouTube history |
+| Spotify | Unavailable | Local only | Passes recent listens to the next radio request |
+| SoundCloud | Unavailable | Local only | Uses the latest available listened track as the next station seed |
+| Public YouTube and local files | Unavailable | Local only | None |
+
+In `mixed`, each track uses its own service. Pressing `d` skips the track and
+immediately blocks it locally, including in an already fetched queue. The player
+submits the dislike before requesting more recommendations. If the service rejects
+a change, the local action still applies and the player reports the sync failure.
+Pressing `n` alone never sets an account dislike. My Vibe sends a skip for
+Next and Dislike. Stopping, quitting, restarting the wave, going back and stream
+errors do not send a skip.
+
+For YouTube history and Spotify and SoundCloud radio, plavno counts a listen
+once per playback after 30 seconds of audio or half the track, whichever comes
+first. Pausing, preloading, scrubbing and jumping ahead add no listening time.
+Signed-in YouTube playback uses the player response and its playback tracking
+endpoint to update history. This does not download the audio again.
+Spotify and SoundCloud keep the original seed until a track qualifies.
+Restarting the wave resets the radio seed. Update `plavno-spotify` together
+with `plavno` to use the new radio behavior.
+
 ## Yandex Music
 
 Run `plavno login yandex` (`plavno login` is an alias) and paste an OAuth token

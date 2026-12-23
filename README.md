@@ -303,9 +303,10 @@ Configuration lives in `~/.config/plavno`; history and permanent dislikes live i
 while history and caches use `%LOCALAPPDATA%\plavno`; private directories use a
 protected user ACL. `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`
 override the corresponding roots on all platforms.
-History stores metadata for the last 2000 plays. Yandex and VK also receive account
-dislikes; `u` undoes them. Volume starts at 100%, speed at 1x. Changing speed also
-changes pitch.
+History stores metadata for the last 2000 plays. Yandex, VK and signed-in YouTube
+Music also receive dislikes. Press `u` to undo the last dislike. See
+[service feedback](docs/services.md#service-feedback) for details.
+Volume starts at 100%, speed at 1x. Changing speed also changes pitch.
 
 On Linux, media keys and `playerctl` work through session D-Bus, for example:
 `playerctl -p plavno play-pause` or `playerctl -p plavno position 5+`.
