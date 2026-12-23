@@ -1075,7 +1075,11 @@ impl Engine {
             return;
         }
         self.trim_cache();
+        self.prepare_next();
         self.warm_previous();
+    }
+
+    fn prepare_next(&mut self) {
         let Some(track) = self.queue.upcoming.front().cloned() else {
             self.cancel_prefetch();
             return;
@@ -1383,10 +1387,14 @@ impl Engine {
                                 Feedback::Started,
                                 0.0,
                             ));
-                            if self.track_favorites(&track) {
-                                self.request(Request::FavoriteState(self.epoch, track.clone()));
-                            }
                         }
+                        let rating = (seeking.is_none() && self.track_favorites(&track))
+                            .then(|| Request::FavoriteState(self.epoch, track.clone()));
+                        let prioritize_next = self
+                            .queue
+                            .upcoming
+                            .front()
+                            .is_some_and(|t| self.is_youtube(t));
                         self.current = Some(Playing {
                             track,
                             progress: prepared.progress,
@@ -1400,10 +1408,20 @@ impl Engine {
                         if self.scrubbing.is_none() {
                             self.message.clear();
                         }
+                        // The service thread serializes resolution, rating queries and queue updates.
+                        // Start YouTube audio before a slow API call can block the resolver.
+                        if prioritize_next {
+                            self.prefetch_next();
+                        }
+                        if let Some(request) = rating {
+                            self.request(request);
+                        }
                         if self.queue.upcoming.len() < 2 && !self.exhausted {
                             self.more();
                         }
-                        self.prefetch_next();
+                        if !prioritize_next {
+                            self.prefetch_next();
+                        }
                     }
                     Err(error) => {
                         if self.seeking.is_none() {
@@ -1844,6 +1862,7 @@ mod tests {
         fail: Option<String>,
         rate_limited: bool,
         favorite: bool,
+        rating_gate: Option<(Sender<usize>, Receiver<()>)>,
         favorite_changes: usize,
         favorite_fail: bool,
         dislikes: Vec<(String, bool)>,
@@ -1867,6 +1886,11 @@ mod tests {
         }
 
         fn favorite_state(&mut self, track: &Track) -> Result<Option<bool>> {
+            let gate = self.0.lock().unwrap().rating_gate.take();
+            if let Some((started, release)) = gate {
+                started.send(self.0.lock().unwrap().resolved.len())?;
+                release.recv_timeout(Duration::from_secs(5))?;
+            }
             let log = self.0.lock().unwrap();
             Ok(Some(if log.mode.is_favorites() {
                 track.id != "1" || log.favorite
@@ -2235,6 +2259,33 @@ mod tests {
         });
         assert_eq!(log.lock().unwrap().more_history.len(), 3);
         assert!(log.lock().unwrap().resolved.is_empty());
+    }
+
+    #[test]
+    fn youtube_prefetch_can_finish_while_rating_is_blocked() {
+        let (started, count) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let log = Arc::new(Mutex::new(ServiceLog {
+            rating_gate: Some((started, gate)),
+            ..ServiceLog::default()
+        }));
+        let (mut engine, _, events) = Engine::new(Box::new(TestBackend(log.clone()))).unwrap();
+        engine.paused = true;
+        engine.start();
+        engine.source = "ytmusic";
+        engine.services[0].key = "ytmusic";
+        pump(&mut engine, &events, |e| e.current.is_some());
+        assert_eq!(count.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        pump(&mut engine, &events, |e| {
+            e.prefetch
+                .as_ref()
+                .is_some_and(|p| matches!(p.result, Some(Ok(_))))
+        });
+        engine.next();
+        assert_eq!(engine.track().unwrap().id, "2");
+        assert!(!engine.loading);
+        assert_eq!(log.lock().unwrap().resolved.len(), 2);
+        release.send(()).unwrap();
     }
 
     #[test]
