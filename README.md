@@ -157,9 +157,12 @@ For public track radio, no login is needed:
 plavno --source ytmusic --seed VIDEO_ID_OR_URL
 ```
 
-For personal mixes, run `plavno login ytmusic` and paste
-`{"cookies":"/absolute/path/youtube-cookies.txt"}` using a Netscape cookie export,
-then start with `plavno --source ytmusic`.
+For personal mixes, run `plavno login ytmusic`, paste the contents of your
+YouTube Netscape cookie export into the hidden prompt and press **Ctrl+D**.
+Plavno saves the cookies privately.
+You can also run `plavno login ytmusic < youtube-cookies.txt` in a POSIX shell.
+
+Start with `plavno --source ytmusic`.
 `--seed` uses any saved credentials and overrides the saved seed or mix for this
 run without changing the profile. Live streams are not supported.
 With signed-in cookies, `l` toggles the track's YouTube like. Press `f` to shuffle

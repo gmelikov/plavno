@@ -119,7 +119,22 @@ installation method. If JavaScript challenge solving fails, `--list-formats` can
 still exit successfully while listing only images; that does not confirm that
 audio is available. plavno reports the missing solver requirement explicitly.
 
-Run `plavno login spotify` or `plavno login ytmusic` and paste a profile:
+For YouTube Music, run `plavno login ytmusic` and paste the full Netscape HTTP
+Cookie File into the hidden prompt. Keep the tabs and line breaks. Press **Ctrl+D**
+to save after pasting. **Enter** adds a line break and **Ctrl+C** cancels.
+You can also redirect the export from a POSIX shell:
+
+```sh
+plavno login ytmusic < youtube-cookies.txt
+```
+
+Plavno checks the export locally and saves only YouTube cookies in a private file
+beside `ytmusic.json`. Account access is checked during playback. A new import
+replaces the profile and removes the previous Plavno-managed export. Files you
+referenced by path remain untouched. Keep the original export private.
+
+For Spotify or custom YouTube settings, run `plavno login spotify` or
+`plavno login ytmusic` and paste a JSON profile:
 
 | Service | Profile example | Requirements |
 |---|---|---|

@@ -1,3 +1,5 @@
+mod youtube;
+
 use anyhow::{Context, Result, ensure};
 use std::{
     env, fs,
@@ -202,17 +204,61 @@ pub fn login_provider(source: &str) -> Result<()> {
 
 pub fn login_manual(source: &str) -> Result<()> {
     let path = profile_path(source)?;
+    if source == "ytmusic" {
+        return youtube::login(&path);
+    }
     println!("Enter a JSON connection profile. See README for fields and optional dependencies.");
     let value = rpassword::prompt_password("Connection profile (hidden input): ")?;
+    let profile = parse_profile(&value)?;
+    save_private(&path, serde_json::to_vec(&profile)?.as_slice())?;
+    println!("Profile saved to {}", path.display());
+    Ok(())
+}
+
+fn parse_profile(value: &str) -> Result<serde_json::Value> {
     let profile: serde_json::Value =
-        serde_json::from_str(&value).map_err(|_| anyhow::anyhow!("Invalid JSON profile"))?;
+        serde_json::from_str(value).map_err(|_| anyhow::anyhow!("Invalid JSON profile"))?;
     ensure!(
         profile.as_object().is_some_and(|obj| !obj.is_empty()),
         "The profile must be a non-empty JSON object"
     );
-    save_private(&path, serde_json::to_vec(&profile)?.as_slice())?;
-    println!("Profile saved to {}", path.display());
+    Ok(profile)
+}
+
+pub(crate) fn save_cookie_profile(
+    path: &Path,
+    source: &str,
+    existing: &serde_json::Value,
+    mut profile: serde_json::Value,
+    cookies: &str,
+    auth: &str,
+) -> Result<()> {
+    let mut random = [0; 8];
+    plavno_platform::Random::new()?.read_exact(&mut random)?;
+    let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let cookie_path = path.with_file_name(format!("{source}.cookies-{suffix}.txt"));
+    save_private(&cookie_path, cookies.as_bytes())?;
+    profile["auth"] = auth.into();
+    profile["cookies"] = cookie_path.to_string_lossy().as_ref().into();
+    if let Err(error) = save_private(path, &serde_json::to_vec(&profile)?) {
+        let _ = fs::remove_file(&cookie_path);
+        return Err(error);
+    }
+    remove_managed_cookies(path, source, existing, auth);
     Ok(())
+}
+
+fn remove_managed_cookies(path: &Path, source: &str, existing: &serde_json::Value, auth: &str) {
+    if let Some(old) = existing["cookies"].as_str().map(Path::new)
+        && existing["auth"] == auth
+        && old.parent() == path.parent()
+        && old
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with(&format!("{source}.cookies-")) && s.ends_with(".txt"))
+    {
+        let _ = fs::remove_file(old);
+    }
 }
 
 pub(crate) fn temp_path(parent: &Path, prefix: &str) -> PathBuf {

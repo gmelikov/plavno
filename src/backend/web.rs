@@ -196,6 +196,12 @@ struct Cookie {
 }
 
 impl Cookies {
+    pub(crate) fn retain_domain(&mut self, domain: &str) {
+        let suffix = format!(".{domain}");
+        self.0
+            .retain(|c| c.domain == domain || c.domain.ends_with(&suffix));
+    }
+
     pub fn netscape(&self) -> String {
         let mut data = String::from("# Netscape HTTP Cookie File\n");
         for cookie in &self.0 {

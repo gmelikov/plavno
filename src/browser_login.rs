@@ -755,27 +755,7 @@ pub fn login(source: &str) -> Result<()> {
             );
         }
     }
-    let mut random = [0; 8];
-    plavno_platform::Random::new()?.read_exact(&mut random)?;
-    let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let cookie_path = path.with_file_name(format!("{source}.cookies-{suffix}.txt"));
-    config::save_private(&cookie_path, cookies.as_bytes())?;
-    profile["auth"] = "browser".into();
-    profile["cookies"] = cookie_path.to_string_lossy().as_ref().into();
-    if let Err(error) = config::save_private(&path, &serde_json::to_vec(&profile)?) {
-        let _ = fs::remove_file(&cookie_path);
-        return Err(error);
-    }
-    if let Some(old) = existing["cookies"].as_str().map(Path::new)
-        && existing["auth"] == "browser"
-        && old.parent() == path.parent()
-        && old
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.starts_with(&format!("{source}.cookies-")) && s.ends_with(".txt"))
-    {
-        let _ = fs::remove_file(old);
-    }
+    config::save_cookie_profile(&path, source, &existing, profile, &cookies, "browser")?;
     println!("Connected. Start playback with: plavno --source {source}");
     Ok(())
 }

@@ -297,3 +297,72 @@ fn newest_favorites_flag_is_accepted_and_conflicts_with_local_files() {
         "{error}"
     );
 }
+
+#[test]
+fn youtube_login_imports_private_cookies_and_preserves_profile_on_bad_input() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let config = ConfigDir::new();
+    let login = |input: &str, success: bool| {
+        let mut child = config
+            .command()
+            .args(["login", "ytmusic"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.success(), success);
+        for bytes in [output.stdout, output.stderr] {
+            assert!(!String::from_utf8_lossy(&bytes).contains("fixture-secret"));
+        }
+    };
+    let dir = config.0.join("plavno");
+    let path = dir.join("ytmusic.json");
+    let cookie_path = || {
+        let profile: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        PathBuf::from(profile["cookies"].as_str().unwrap())
+    };
+    let input = "# Netscape HTTP Cookie File\r\n\r\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tfixture-secret\r\n.notyoutube.com\tTRUE\t/\tTRUE\t0\tOTHER\tignored\r\n";
+    login(input, true);
+    let first = cookie_path();
+    assert_eq!(first.parent(), Some(dir.as_path()));
+    let data = fs::read_to_string(&first).unwrap();
+    assert!(data.contains("fixture-secret"));
+    assert!(!data.contains("ignored"));
+    #[cfg(unix)]
+    for file in [&path, &first] {
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    for bad in [
+        "",
+        "fixture-secret",
+        "# Netscape HTTP Cookie File\n",
+        ".youtube.com\tTRUE\t/\tTRUE\t1\tSAPISID\tfixture-secret",
+        ".notyoutube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tfixture-secret",
+    ] {
+        login(bad, false);
+        assert_eq!(cookie_path(), first);
+        assert_eq!(fs::read_to_string(&first).unwrap(), data);
+    }
+    login(input, true);
+    assert!(!first.exists());
+    let second = cookie_path();
+    assert!(second.exists());
+    login(r#"{"playlist":"PLtest"}"#, true);
+    assert!(!second.exists());
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        r#"{"playlist":"PLtest"}"#
+    );
+}

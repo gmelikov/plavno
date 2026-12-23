@@ -19,16 +19,20 @@ fn client_context() -> Value {
     },"user":{}})
 }
 
-fn authorization(cookies: &str, now: u64) -> Result<String> {
+fn account_cookie(cookies: &str) -> Result<&str> {
     let cookie = |name: &str| {
         cookies.split(';').find_map(|part| {
             let (key, value) = part.trim().split_once('=')?;
             (key == name && !value.is_empty()).then_some(value)
         })
     };
-    let sid = cookie("SAPISID")
+    cookie("SAPISID")
         .or_else(|| cookie("__Secure-3PAPISID"))
-        .context("YouTube account access requires signed-in cookies; refresh the cookie export")?;
+        .context("YouTube account access requires signed-in cookies; refresh the cookie export")
+}
+
+pub(super) fn authorization(cookies: &str, now: u64) -> Result<String> {
+    let sid = account_cookie(cookies)?;
     Ok(format!(
         "SAPISIDHASH {now}_{:x}",
         Sha1::digest(format!("{now} {sid} {ORIGIN}"))
@@ -202,6 +206,15 @@ fn music_track(item: &Value) -> Option<Track> {
 }
 
 impl YouTube {
+    pub(crate) fn import_cookies(input: &str) -> Result<String> {
+        let mut cookies = web::Cookies::parse(input)?;
+        cookies.retain_domain("youtube.com");
+        let header = cookies.header(&format!("{ORIGIN}/youtubei/v1/browse"))?;
+        // Check the same local prerequisites as the first Music request, without network I/O.
+        account_cookie(&header)?;
+        Ok(cookies.netscape())
+    }
+
     pub(crate) fn has_favorites_profile(profile: &std::path::Path) -> bool {
         configured(profile)
     }
