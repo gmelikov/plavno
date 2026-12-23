@@ -87,14 +87,23 @@ pub fn backends_with_overrides(
         let profile_state = plavno_platform::private_file(&path);
         let ready = matches!(profile_state, Ok(true))
             || (seed.is_some() && matches!(key, "ytmusic" | "soundcloud"));
-        let youtube_favorites = key == "ytmusic" && YouTube::has_favorites_profile(&path);
+        let backend = ready.then(|| -> Box<dyn Backend> {
+            match key {
+                "soundcloud" => Box::new(SoundCloud::new(path).with_seed(seed)),
+                "vk" => Box::new(Vk::new(path)),
+                "ytmusic" => Box::new(YouTube::new(path).with_seed(seed)),
+                _ => Box::new(Bridge::new(key, name, path).with_seed(seed)),
+            }
+        });
         services.push(Service {
             key,
             name,
             available: ready,
-            favorites: key == "vk" || youtube_favorites,
-            favorites_shuffle: key == "vk" || youtube_favorites,
-            wave_styles: key == "vk" || (youtube_favorites && seed.is_none()),
+            favorites: backend.as_ref().is_some_and(|b| b.supports_favorites()),
+            favorites_shuffle: backend
+                .as_ref()
+                .is_some_and(|b| b.supports_favorites_shuffle()),
+            wave_styles: backend.as_ref().is_some_and(|b| b.supports_wave_styles()),
             allow_repeats: false,
             status: if seed.is_some() && ready {
                 "Session radio override".into()
@@ -116,14 +125,7 @@ pub fn backends_with_overrides(
                 format!("Connect with: plavno login {key}")
             },
         });
-        if ready {
-            backends.push(match key {
-                "soundcloud" => Box::new(SoundCloud::new(path).with_seed(seed)),
-                "vk" => Box::new(Vk::new(path)),
-                "ytmusic" => Box::new(YouTube::new(path).with_seed(seed)),
-                _ => Box::new(Bridge::new(key, name, path).with_seed(seed)),
-            });
-        }
+        backends.extend(backend);
     }
     let local = match directory {
         Some(path) => Ok(Some(validate_local_directory(&path)?)),

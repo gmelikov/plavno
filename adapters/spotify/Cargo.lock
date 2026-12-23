@@ -1407,6 +1407,7 @@ dependencies = [
  "plavno-platform",
  "protobuf",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 

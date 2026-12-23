@@ -1,3 +1,4 @@
+use super::library::{Library, Provider};
 use super::{
     Backend, Feedback, Input, RateLimited, Track, rate_limit::HttpCooldown,
     stream_cache::StreamCache, web,
@@ -93,6 +94,7 @@ pub struct Bridge {
     key: &'static str,
     name: &'static str,
     profile: PathBuf,
+    library: Library,
     seed: Option<String>,
     worker: Option<Worker>,
     played: VecDeque<String>,
@@ -105,6 +107,7 @@ impl Bridge {
         Self {
             key,
             name,
+            library: Library::new(Provider::Spotify, &profile),
             profile,
             seed: None,
             worker: None,
@@ -151,6 +154,9 @@ impl Bridge {
             self.worker = Some(worker);
         }
         let mut request = json!({"source":self.key,"profile":self.profile,"seed":self.seed,"method":method,"track":track,"history":history});
+        if let Some(fingerprint) = self.library.token_fingerprint() {
+            request["profile_sha256"] = json!(fingerprint);
+        }
         if method == "more" {
             request["played"] = json!(self.played);
         }
@@ -197,12 +203,14 @@ impl Backend for Bridge {
         let mut tracks: Vec<Track> = serde_json::from_value(self.call("start", None, &[])?)
             .context("Invalid wave tracks")?;
         sanitize_covers(&mut tracks);
+        self.library.spotify_batch(&tracks);
         Ok(tracks)
     }
     fn more(&mut self, history: &[String]) -> Result<Vec<Track>> {
         let mut tracks: Vec<Track> = serde_json::from_value(self.call("more", None, history)?)
             .context("Invalid wave tracks")?;
         sanitize_covers(&mut tracks);
+        self.library.spotify_batch(&tracks);
         Ok(tracks)
     }
     fn resolve(&mut self, track: &Track) -> Result<Input> {
@@ -265,6 +273,18 @@ impl Backend for Bridge {
         Ok(())
     }
 
+    fn supports_favorites(&self) -> bool {
+        self.library.available()
+    }
+
+    fn favorite_state(&mut self, track: &Track) -> Result<Option<bool>> {
+        self.library.state(&track.id)
+    }
+
+    fn toggle_favorite(&mut self, track: &Track) -> Result<bool> {
+        self.library.toggle(&track.id)
+    }
+
     fn set_dislike(&mut self, track: &Track, disliked: bool) -> Result<bool> {
         if disliked {
             self.played.retain(|id| id != &track.id);
@@ -282,6 +302,28 @@ fn sanitize_covers(tracks: &mut [Track]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spotify_library_does_not_start_the_playback_helper() {
+        let dir = std::env::temp_dir().join(format!("plavno-sp-liked-{}", std::process::id()));
+        let path = dir.join("spotify.json");
+        crate::config::save_private(&path, br#"{"token":"test-token"}"#).unwrap();
+        let mut backend = Bridge::new("spotify", "Spotify", path);
+        assert!(backend.supports_favorites());
+        assert!(!backend.supports_favorites_shuffle());
+        let (base, server) = web::fixture_server(|_| vec!["[true]".into(), String::new()]);
+        backend.library.use_fixture(&base);
+        let track: Track = serde_json::from_value(
+            json!({"id":"spotify:track:0000000000000000000001","artist":"Artist","title":"Track"}),
+        )
+        .unwrap();
+        assert_eq!(backend.favorite_state(&track).unwrap(), Some(true));
+        assert!(!backend.toggle_favorite(&track).unwrap());
+        assert_eq!(backend.favorite_state(&track).unwrap(), Some(false));
+        assert!(backend.worker.is_none());
+        assert_eq!(server.join().unwrap().len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

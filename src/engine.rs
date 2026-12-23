@@ -596,12 +596,16 @@ impl Engine {
             .any(|s| s.key == self.source && s.favorites_shuffle)
     }
 
-    fn track_favorites(&self, track: &Track) -> bool {
-        let key = if track.source.is_empty() {
+    fn track_source<'a>(&self, track: &'a Track) -> &'a str {
+        if track.source.is_empty() {
             self.source
         } else {
             &track.source
-        };
+        }
+    }
+
+    fn track_favorites(&self, track: &Track) -> bool {
+        let key = self.track_source(track);
         self.services.iter().any(|s| s.key == key && s.favorites)
     }
 
@@ -1471,7 +1475,8 @@ impl Engine {
                             .queue
                             .upcoming
                             .front()
-                            .is_some_and(|t| self.is_youtube(t));
+                            .is_some_and(|t| self.is_youtube(t))
+                            || self.track_source(&track) == "spotify";
                         self.current = Some(Playing {
                             track,
                             progress: prepared.progress,
@@ -1486,7 +1491,7 @@ impl Engine {
                             self.message.clear();
                         }
                         // The service thread serializes resolution, rating queries and queue updates.
-                        // Start YouTube audio before a slow API call can block the resolver.
+                        // Start the next load before a slow library call can block the resolver.
                         if prioritize_next {
                             self.prefetch_next();
                         }
@@ -1671,7 +1676,7 @@ impl Engine {
         (self.epoch, self.playback_serial)
     }
     fn is_youtube(&self, track: &Track) -> bool {
-        track.source == "ytmusic" || track.source.is_empty() && self.source == "ytmusic"
+        self.track_source(track) == "ytmusic"
     }
 
     fn pending_youtube_track(&self) -> bool {

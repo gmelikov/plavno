@@ -18,7 +18,7 @@ A lightweight TUI player for Linux, macOS and Windows with music streams from po
   Windows, with track information, album artwork, playback position and speed.
 - **Service waves and shuffle** — Yandex My Vibe, VK recommendations, library shuffle,
   and Wave Shuffle across connected services.
-- **Likes and dislikes** — like/unlike in Yandex, VK or YouTube Music, exclude unwanted tracks, and undo dislikes.
+- **Likes and dislikes** — manage favorites in Yandex, VK, YouTube Music and Spotify, exclude unwanted tracks, and undo dislikes.
 - **Mouse and hotkeys** — click controls, drag to seek, scroll for volume, and select track text to copy.
 - **Listening history** — search past plays by title or artist and replay tracks.
 - **RAM buffering and prefetch** — start playback while downloading; cache adjacent tracks for seeking and replay.
@@ -142,6 +142,8 @@ Run `plavno login spotify` and paste a JSON profile with an OAuth token with
 `streaming` scope and client ID. Premium is required. Start with
 `plavno --source spotify --seed spotify:track:TRACK_ID`.
 A saved profile seed is also supported; `--seed` overrides it for this run.
+To use `l` for Liked Songs, include `user-library-read` and `user-library-modify`
+in the token scopes.
 
 ### YouTube Music
 

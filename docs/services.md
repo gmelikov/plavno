@@ -12,7 +12,7 @@ Service integrations use unofficial APIs and depend on account access.
 | Yandex Music | Like or unlike | Account dislike or undo | Reports listens to account history. My Vibe also receives radio start, track start, skip and finish. |
 | VK | Add to or remove from My Music | Account dislike or undo | None |
 | YouTube Music with sign-in | Like or unlike | Account dislike or undo | Adds listened tracks to YouTube history |
-| Spotify | Unavailable | Local only | Passes recent listens to the next radio request |
+| Spotify | Save to or remove from Liked Songs | Local only | Passes recent listens to the next radio request |
 | SoundCloud | Unavailable | Local only | Uses the latest available listened track as the next station seed |
 | Public YouTube and local files | Unavailable | Local only | None |
 
@@ -122,6 +122,18 @@ For public tracks, `seed` alone is enough; `client_id` is discovered automatical
 Token or Netscape `cookies` may be needed for account access.
 
 ## Spotify and YouTube Music
+
+For Spotify Liked Songs, request `user-library-read` and `user-library-modify`
+alongside `streaming` when authorizing the application. Plavno checks
+[library membership](https://developer.spotify.com/documentation/web-api/reference/check-library-contains)
+in batches of up to 40 tracks and uses the Web API to
+[save](https://developer.spotify.com/documentation/web-api/reference/save-library-items)
+or [remove](https://developer.spotify.com/documentation/web-api/reference/remove-library-items)
+the selected track. The playback helper can keep working after the Web API
+token expires. Run `plavno login spotify` again with a fresh token for the same
+account and restart the player to restore library access. The helper reuses a
+session only with the token that created it. On the first run after upgrading
+from an older helper, sign in again if the saved token has expired.
 
 Release archives include the Spotify helper. Keep `plavno-spotify` next to the
 player, or put it on PATH. `PLAVNO_SPOTIFY_HELPER` overrides discovery; otherwise

@@ -7,11 +7,12 @@ use librespot_metadata::audio::{AudioItem, UniqueFields, file::AudioFileFormat, 
 use librespot_protocol::storage_resolve::StorageResolveResponse;
 use protobuf::Message;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
     collections::HashSet,
     fs,
-    io::{BufRead, Write},
+    io::{BufRead, Read, Write},
     path::Path,
     time::Duration,
 };
@@ -52,8 +53,43 @@ fn private(path: &Path) -> Result<()> {
     Ok(())
 }
 
+// Keep the lock through Session::connect, which writes reusable credentials.
+// A missing binding (including caches from older helpers) requires a fresh login.
+fn bind_cache(directory: &Path, fingerprint: &str) -> Result<fs::File> {
+    let path = directory.join("profile.sha256");
+    let mut binding = plavno_platform::private_options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    private(&path)?;
+    binding.lock()?;
+    let mut old = Vec::new();
+    (&mut binding).take(65).read_to_end(&mut old)?;
+    let credentials = directory.join("credentials.json");
+    match fs::symlink_metadata(&credentials) {
+        Ok(_) => {
+            private(&credentials)?;
+            if old != fingerprint.as_bytes() {
+                fs::remove_file(credentials)?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    if old != fingerprint.as_bytes() {
+        use std::io::Seek;
+        binding.rewind()?;
+        binding.set_len(0)?;
+        binding.write_all(fingerprint.as_bytes())?;
+        binding.sync_all()?;
+    }
+    Ok(binding)
+}
+
 impl Spotify {
-    async fn connect(path: &str, seed: Option<&str>) -> Result<Self> {
+    async fn connect(path: &str, seed: Option<&str>, expected: Option<&str>) -> Result<Self> {
         let path = Path::new(path);
         private(path)?;
         let profile: Value = serde_json::from_slice(&fs::read(path)?)?;
@@ -70,26 +106,27 @@ impl Spotify {
         }
         fs::create_dir_all(&directory)?;
         plavno_platform::private_directory(&directory)?;
-        let credentials_path = directory.join("credentials.json");
-        if fs::symlink_metadata(&credentials_path).is_ok() {
-            private(&credentials_path)?;
-        }
+        let token = profile["token"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .context("Spotify needs an access token with the streaming scope")?;
+        let fingerprint = format!("{:x}", Sha256::digest(token.as_bytes()));
+        ensure!(
+            expected.is_none_or(|value| value == fingerprint),
+            "Spotify profile changed"
+        );
+        let binding = bind_cache(&directory, &fingerprint)?;
         let cache = Cache::new(Some(&directory), None, None, None)?;
-        let credentials = if let Some(credentials) = cache.credentials() {
-            credentials
-        } else {
-            Credentials::with_access_token(
-                profile["token"]
-                    .as_str()
-                    .context("Spotify needs an access token with the streaming scope")?,
-            )
-        };
+        let credentials = cache
+            .credentials()
+            .unwrap_or_else(|| Credentials::with_access_token(token));
         let mut config = SessionConfig::default();
         if let Some(client) = profile["client_id"].as_str() {
             config.client_id = client.into();
         }
         let session = Session::new(config, Some(cache));
         session.connect(credentials, true).await?;
+        drop(binding);
         ensure!(
             session
                 .user_data()
@@ -260,6 +297,7 @@ async fn handle(adapter: &mut Option<Spotify>, request: &Value) -> Result<Value>
                     .as_str()
                     .context("Missing profile path")?,
                 request["seed"].as_str(),
+                request["profile_sha256"].as_str(),
             )
             .await?,
         );
@@ -336,6 +374,38 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reusable_credentials_only_survive_for_the_same_token() {
+        let directory = std::env::temp_dir().join(format!(
+            "plavno-spotify-binding-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        plavno_platform::private_directory(&directory).unwrap();
+        let path = directory.join("credentials.json");
+        let save = || {
+            plavno_platform::private_options()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"fixture")
+                .unwrap()
+        };
+        save();
+        drop(bind_cache(&directory, "a").unwrap());
+        assert!(!path.exists());
+        save();
+        drop(bind_cache(&directory, "a").unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"fixture");
+        drop(bind_cache(&directory, "b").unwrap());
+        assert!(!path.exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn spotify_prefers_400_and_caps_both_cover_dimensions() {
