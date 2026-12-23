@@ -114,7 +114,7 @@ are not included in the archives. On macOS, use `brew install ffmpeg`.
 | VK Music | `vk` | 🟢 | Recommendations, My Music shuffle, flow presets | Installed Chrome/Chromium or manual session import |
 | SoundCloud | `soundcloud` | — | Track stations | Browser sign-in or a public seed track |
 | Spotify | `spotify` | — | Track radio | Optional Rust helper; Premium and OAuth |
-| YouTube Music | `ytmusic` | — | Home mixes, mood playlists, track radio and Liked Music shuffle | External yt-dlp; cookies or a public seed |
+| YouTube Music | `ytmusic` | 🟢 | Home mixes, mood playlists, track radio and Liked Music shuffle | External yt-dlp; cookies or a public seed |
 | Local music | `local` | — | Recursive directory shuffle | A local music directory |
 
 ### Yandex Music
