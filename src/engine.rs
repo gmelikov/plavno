@@ -26,6 +26,7 @@ pub enum Event {
     Control(Command),
     InputError,
     Batch(u64, Result<Vec<Track>>),
+    WaveUpdated(u64),
     Prepared(u64, u64, Track, Result<Box<Prepared>>),
     Cached(u64, u64, Track, Arc<CachedAudio>),
     Warmed(u64, Track, Arc<AtomicBool>, Result<Arc<CachedAudio>>),
@@ -290,13 +291,18 @@ impl Engine {
                             Event::Batch(epoch, backend.more(&history))
                         }
                         Request::Feedback(epoch, track, kind, seconds) => {
-                            if let Err(error) = backend.feedback(&track, kind, seconds) {
-                                let _ = tx.send(Event::Warning(
-                                    epoch,
-                                    format!("Playback feedback: {error}"),
-                                ));
+                            let result = if matches!(kind, Feedback::Listened) {
+                                backend.record_listen(&track, seconds)
+                            } else {
+                                backend.feedback(&track, kind, seconds).map(|_| false)
+                            };
+                            match result {
+                                Ok(true) => Event::WaveUpdated(epoch),
+                                Ok(false) => continue,
+                                Err(error) => {
+                                    Event::Warning(epoch, format!("Playback feedback: {error}"))
+                                }
                             }
-                            continue;
                         }
                         Request::FavoriteState(epoch, track) => {
                             let result = backend.favorite_state(&track);
@@ -1334,6 +1340,12 @@ impl Engine {
                 }
             }
             Event::Control(command) => self.control(command),
+            Event::WaveUpdated(epoch) if epoch == self.epoch && self.exhausted => {
+                self.exhausted = false;
+                if !self.stopped && self.queue.upcoming.len() < 2 {
+                    self.more();
+                }
+            }
             Event::Batch(epoch, result) if epoch == self.epoch => {
                 self.batch_pending = false;
                 match result {
@@ -1935,6 +1947,7 @@ mod tests {
         dislike_fail: bool,
         more_batches: VecDeque<Vec<Track>>,
         more_history: Vec<Vec<String>>,
+        refresh_on_listen: bool,
     }
 
     struct TestBackend(Arc<Mutex<ServiceLog>>);
@@ -2050,6 +2063,11 @@ mod tests {
             Ok(Input::File(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone.flac"),
             ))
+        }
+
+        fn record_listen(&mut self, track: &Track, seconds: f64) -> Result<bool> {
+            self.feedback(track, Feedback::Listened, seconds)?;
+            Ok(self.0.lock().unwrap().refresh_on_listen)
         }
 
         fn feedback(&mut self, track: &Track, kind: Feedback, seconds: f64) -> Result<()> {
@@ -2325,6 +2343,30 @@ mod tests {
         });
         assert_eq!(log.lock().unwrap().more_history.len(), 3);
         assert!(log.lock().unwrap().resolved.is_empty());
+    }
+
+    #[test]
+    fn new_seed_revives_a_short_station_after_early_exhaustion() {
+        let log = Arc::new(Mutex::new(ServiceLog {
+            refresh_on_listen: true,
+            more_batches: VecDeque::from([vec![], vec![track(4)]]),
+            ..ServiceLog::default()
+        }));
+        let (mut engine, _, events) = Engine::new(Box::new(TestBackend(log.clone()))).unwrap();
+        engine.paused = true;
+        engine.start();
+        pump(&mut engine, &events, prefetch_ready);
+        engine.next();
+        pump(&mut engine, &events, |e| e.exhausted);
+        let playing = engine.current.as_ref().unwrap();
+        playing
+            .progress
+            .samples
+            .store(playing.samples_per_second * 30, Ordering::Relaxed);
+        engine.tick().unwrap();
+        pump(&mut engine, &events, |e| e.queue.upcoming.len() == 2);
+        assert_eq!(engine.queue.upcoming.back().unwrap().id, "4");
+        assert_eq!(log.lock().unwrap().more_history.len(), 2);
     }
 
     #[test]

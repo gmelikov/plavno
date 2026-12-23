@@ -283,6 +283,11 @@ pub trait Backend: Send {
     }
     fn invalidate_stream(&mut self, _track: &Track) {}
     fn feedback(&mut self, track: &Track, kind: Feedback, seconds: f64) -> Result<()>;
+    /// True if a new radio seed can revive an exhausted queue.
+    fn record_listen(&mut self, track: &Track, seconds: f64) -> Result<bool> {
+        self.feedback(track, Feedback::Listened, seconds)?;
+        Ok(false)
+    }
     fn supports_favorites(&self) -> bool {
         false
     }

@@ -4,7 +4,15 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+};
+
+struct Station {
+    endpoint: String,
+    next_offset: Option<String>,
+}
 
 pub struct SoundCloud {
     profile: PathBuf,
@@ -17,7 +25,9 @@ pub struct SoundCloud {
     client: String,
     token: Option<String>,
     cookies: web::Cookies,
-    seed: String,
+    links: VecDeque<(String, String)>,
+    played_seed: Option<(String, String)>,
+    station: Option<Station>,
     seed_override: Option<String>,
     user_agent: String,
 }
@@ -35,7 +45,9 @@ impl SoundCloud {
             client: String::new(),
             token: None,
             cookies: web::Cookies::default(),
-            seed: String::new(),
+            links: VecDeque::new(),
+            played_seed: None,
+            station: None,
             seed_override: None,
             user_agent: web::USER_AGENT.into(),
         }
@@ -190,16 +202,21 @@ impl SoundCloud {
         format!("{}{path}", self.api)
     }
 
-    fn wave(&mut self, history: &[String]) -> Result<Vec<Track>> {
+    fn station_endpoint(&mut self) -> Result<String> {
         self.init()?;
+        let seed = self
+            .played_seed
+            .as_ref()
+            .map(|(_, url)| url.as_str())
+            .or(self.seed_override.as_deref())
+            .or_else(|| self.config.as_ref().unwrap()["seed"].as_str())
+            .unwrap_or_default();
         ensure!(
-            self.seed.starts_with("https://soundcloud.com/")
-                || self.seed.starts_with("https://www.soundcloud.com/"),
+            seed.starts_with("https://soundcloud.com/")
+                || seed.starts_with("https://www.soundcloud.com/"),
             "Configure a SoundCloud seed track URL"
         );
-        let mut station = self
-            .seed
-            .replace("https://www.soundcloud.com/", "https://soundcloud.com/");
+        let mut station = seed.replace("https://www.soundcloud.com/", "https://soundcloud.com/");
         if !station.contains("/stations/track/") {
             station = station.replacen("soundcloud.com/", "soundcloud.com/stations/track/", 1);
         }
@@ -216,10 +233,51 @@ impl SoundCloud {
                     })
             })
             .context("SoundCloud did not return a track station")?;
-        let data = self.get(
-            &self.endpoint(&format!("stations/{station}/tracks")),
-            &[("limit", "50".into()), ("linked_partitioning", "1".into())],
-        )?;
+        Ok(self.endpoint(&format!("stations/{station}/tracks")))
+    }
+
+    fn wave(&mut self, history: &[String]) -> Result<Vec<Track>> {
+        // A new station can start with a page of recently played songs.
+        for _ in 0..3 {
+            let tracks = self.station_page(history)?;
+            if !tracks.is_empty()
+                || self
+                    .station
+                    .as_ref()
+                    .is_none_or(|s| s.next_offset.is_none())
+            {
+                return Ok(tracks);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn station_page(&mut self, history: &[String]) -> Result<Vec<Track>> {
+        let mut query = vec![("limit", "20".into()), ("linked_partitioning", "1".into())];
+        let endpoint = if let Some(station) = &self.station {
+            let Some(offset) = &station.next_offset else {
+                return Ok(Vec::new());
+            };
+            query.push(("offset", offset.clone()));
+            station.endpoint.clone()
+        } else {
+            self.station_endpoint()?
+        };
+        let data = self.get(&endpoint, &query)?;
+        // Keep only the pagination cursor. Always use our own endpoint and client ID.
+        let next_offset = data["next_href"]
+            .as_str()
+            .and_then(|href| url::Url::parse(href).ok())
+            .and_then(|url| {
+                url.query_pairs()
+                    .find(|(k, _)| k == "offset")
+                    .map(|(_, v)| v.into_owned())
+            })
+            .filter(|offset| {
+                !offset.is_empty()
+                    && offset.len() <= 2048
+                    && self.station.as_ref().and_then(|s| s.next_offset.as_ref()) != Some(offset)
+            });
         let items = data["collection"]
             .as_array()
             .context("Missing SoundCloud station tracks")?;
@@ -229,8 +287,15 @@ impl SoundCloud {
             if let Some(track) = metadata(item)
                 && !history.contains(&track.id)
             {
-                if let Some(link) = item["permalink_url"].as_str() {
-                    self.seed = link.into();
+                if let Some(link) = item["permalink_url"].as_str()
+                    && (link.starts_with("https://soundcloud.com/")
+                        || link.starts_with("https://www.soundcloud.com/"))
+                {
+                    self.links.retain(|(id, _)| id != &track.id);
+                    self.links.push_back((track.id.clone(), link.into()));
+                    if self.links.len() > 100 {
+                        self.links.pop_front();
+                    }
                 }
                 tracks.push(track);
                 if tracks.len() == 20 {
@@ -238,10 +303,10 @@ impl SoundCloud {
                 }
             }
         }
-        ensure!(
-            !tracks.is_empty(),
-            "No playable tracks in the SoundCloud station"
-        );
+        self.station = Some(Station {
+            endpoint,
+            next_offset,
+        });
         Ok(tracks)
     }
 }
@@ -327,14 +392,15 @@ impl Backend for SoundCloud {
         "SoundCloud"
     }
     fn start(&mut self) -> Result<Vec<Track>> {
-        self.init()?;
-        self.seed = self
-            .seed_override
-            .as_deref()
-            .or_else(|| self.config.as_ref().unwrap()["seed"].as_str())
-            .unwrap_or_default()
-            .into();
-        self.wave(&[])
+        self.links.clear();
+        self.played_seed = None;
+        self.station = None;
+        let tracks = self.wave(&[])?;
+        ensure!(
+            !tracks.is_empty(),
+            "No playable tracks in the SoundCloud station"
+        );
+        Ok(tracks)
     }
     fn more(&mut self, history: &[String]) -> Result<Vec<Track>> {
         self.wave(history)
@@ -352,8 +418,32 @@ impl Backend for SoundCloud {
         self.streams.remove(&track.id);
     }
 
+    fn record_listen(&mut self, track: &Track, _: f64) -> Result<bool> {
+        if let Some(link) = self.links.iter().find(|(id, _)| id == &track.id)
+            && self.played_seed.as_ref() != Some(link)
+        {
+            self.played_seed = Some(link.clone());
+            self.station = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn feedback(&mut self, _: &Track, _: Feedback, _: f64) -> Result<()> {
         Ok(())
+    }
+
+    fn set_dislike(&mut self, track: &Track, disliked: bool) -> Result<bool> {
+        if disliked
+            && self
+                .played_seed
+                .as_ref()
+                .is_some_and(|(id, _)| id == &track.id)
+        {
+            self.played_seed = None;
+            self.station = None;
+        }
+        Ok(false)
     }
 }
 
@@ -509,6 +599,50 @@ mod tests {
     }
 
     #[test]
+    fn skipped_station_page_uses_only_the_next_offset() {
+        let directory =
+            std::env::temp_dir().join(format!("plavno-sc-pages-{}", std::process::id()));
+        let path = directory.join("soundcloud.json");
+        crate::config::save_private(
+            &path,
+            br#"{"client_id":"fixture","seed":"https://soundcloud.com/artist/song"}"#,
+        )
+        .unwrap();
+        let (base, server) = web::fixture_server(|_| {
+            vec![
+                json!({"id":"soundcloud:track-stations:12"}).to_string(),
+                json!({
+                    "collection":[{"id":12,"title":"First"}],
+                    "next_href":"https://example.invalid/page?client_id=other&offset=2%2B3"
+                })
+                .to_string(),
+                json!({
+                    "collection":[{"id":12,"title":"Repeated"}],
+                    "next_href":"https://example.invalid/page?offset=40"
+                })
+                .to_string(),
+                json!({"collection":[{"id":13,"title":"Next"}]}).to_string(),
+            ]
+        });
+        let mut backend = SoundCloud::new(path);
+        backend.api = base;
+        assert_eq!(backend.start().unwrap()[0].id, "12");
+        assert_eq!(backend.more(&["12".into()]).unwrap()[0].id, "13");
+        assert!(
+            backend
+                .more(&["12".into(), "13".into()])
+                .unwrap()
+                .is_empty()
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[3].contains("offset=40"));
+        assert!(requests[2].starts_with("GET /stations/soundcloud:track-stations:12/tracks?"));
+        assert!(requests[2].contains("offset=2%2B3") && !requests[2].contains("other"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn session_seed_overrides_the_saved_station_and_survives_restart_without_writes() {
         let directory = std::env::temp_dir().join(format!(
             "plavno-soundcloud-seed-{}-{}",
@@ -523,11 +657,16 @@ mod tests {
         crate::config::save_private(&profile, saved).unwrap();
         let item = serde_json::json!({"id":12,"title":"Track","permalink_url":"https://soundcloud.com/artist/next"});
         let (base, server) = web::fixture_server(|_| {
-            (0..3)
-                .flat_map(|_| {
+            (0..4)
+                .flat_map(|page| {
+                    let collection = if page == 1 {
+                        json!([{"id":14,"title":"Fresh"}])
+                    } else {
+                        json!([{"track":item},{"id":13,"title":"Tail","permalink_url":"https://soundcloud.com/artist/tail"}])
+                    };
                     [
                         json!({"id":"soundcloud:track-stations:12"}).to_string(),
-                        json!({"collection":[{"track":item}]}).to_string(),
+                        json!({"collection":collection}).to_string(),
                     ]
                 })
                 .collect()
@@ -535,12 +674,29 @@ mod tests {
         let mut backend = SoundCloud::new(profile.clone())
             .with_seed(Some("https://soundcloud.com/artist/override"));
         backend.api = base;
-        assert_eq!(backend.start().unwrap()[0].id, "12");
-        assert_eq!(backend.more(&[]).unwrap()[0].id, "12");
-        assert_eq!(backend.start().unwrap()[0].id, "12");
+        let tracks = backend.start().unwrap();
+        backend
+            .feedback(&tracks[1], Feedback::Started, 0.0)
+            .unwrap();
+        backend
+            .feedback(&tracks[1], Feedback::Skipped, 1.0)
+            .unwrap();
+        let history: Vec<_> = tracks.iter().map(|t| t.id.clone()).collect();
+        assert!(backend.more(&history).unwrap().is_empty());
+        assert!(backend.record_listen(&tracks[0], 30.0).unwrap());
+        assert_eq!(backend.more(&history).unwrap()[0].id, "14");
+        backend.set_dislike(&tracks[0], true).unwrap();
+        assert!(backend.more(&history).unwrap().is_empty());
+        assert!(backend.record_listen(&tracks[0], 30.0).unwrap());
+        backend.start().unwrap();
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), 6);
-        for (index, seed) in [(0, "override"), (2, "next"), (4, "override")] {
+        assert_eq!(requests.len(), 8);
+        for (index, seed) in [
+            (0, "override"),
+            (2, "next"),
+            (4, "override"),
+            (6, "override"),
+        ] {
             assert!(requests[index].contains(&format!("%2Fartist%2F{seed}")));
         }
         assert!(requests.iter().all(|request| {
