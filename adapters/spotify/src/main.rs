@@ -101,8 +101,8 @@ impl Spotify {
         Ok(Self { session, seed })
     }
 
-    async fn wave(&mut self, history: &[String]) -> Result<Value> {
-        let previous: Vec<_> = history
+    async fn wave(&self, history: &[String], played: &[&str]) -> Result<Value> {
+        let previous: Vec<_> = played
             .iter()
             .filter_map(|s| SpotifyUri::from_uri(s).ok())
             .filter_map(|uri| {
@@ -116,7 +116,13 @@ impl Spotify {
         let data = self
             .session
             .spclient()
-            .get_apollo_station("tracks", &self.seed, Some(20), previous, true)
+            .get_apollo_station(
+                "tracks",
+                radio_seed(&self.seed, played),
+                Some(20),
+                previous,
+                true,
+            )
             .await?;
         let value: Value = serde_json::from_slice(&data)?;
         let mut ids = Vec::new();
@@ -156,9 +162,6 @@ impl Spotify {
             !results.is_empty(),
             "Spotify returned no playable radio tracks; try another seed"
         );
-        if let Some(uri) = results.last().and_then(|t| t["id"].as_str()) {
-            self.seed = uri.into();
-        }
         Ok(Value::Array(results))
     }
 
@@ -202,6 +205,15 @@ impl Spotify {
         };
         Ok(json!({"url":url,"key":key.0,"hint":hint,"skip":skip,"quality":quality}))
     }
+}
+
+fn radio_seed<'a>(initial: &'a str, played: &[&'a str]) -> &'a str {
+    played
+        .iter()
+        .rev()
+        .copied()
+        .find(|uri| matches!(SpotifyUri::from_uri(uri), Ok(SpotifyUri::Track { .. })))
+        .unwrap_or(initial)
 }
 
 fn seed_uri(profile: &Value, seed: Option<&str>) -> Result<String> {
@@ -261,7 +273,14 @@ async fn handle(adapter: &mut Option<Spotify>, request: &Value) -> Result<Value>
                 .flatten()
                 .filter_map(|id| id.as_str().map(str::to_owned))
                 .collect();
-            spotify.wave(&history).await
+            // History includes unplayed queue entries and is only for deduplication.
+            let played: Vec<_> = request["played"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            spotify.wave(&history, &played).await
         }
         Some("resolve") => {
             spotify
@@ -347,6 +366,20 @@ mod tests {
         assert!(is_rate_limit(&response(429)));
         assert!(!is_rate_limit(&response(403)));
     }
+    #[test]
+    fn radio_uses_the_most_recent_played_track_or_the_initial_seed() {
+        let initial = "spotify:track:0000000000000000000001";
+        let last = "spotify:track:0000000000000000000002";
+        assert_eq!(radio_seed(initial, &[]), initial);
+        assert_eq!(
+            radio_seed(
+                initial,
+                &[initial, last, "spotify:album:0000000000000000000003"]
+            ),
+            last
+        );
+    }
+
     #[test]
     fn session_seed_overrides_the_profile_and_auth_profiles_do_not_need_a_seed() {
         let saved = "spotify:track:0000000000000000000001";

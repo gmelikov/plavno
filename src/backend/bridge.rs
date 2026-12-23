@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use plavno_platform::process::Process;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     ffi::OsString,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -94,6 +95,7 @@ pub struct Bridge {
     profile: PathBuf,
     seed: Option<String>,
     worker: Option<Worker>,
+    played: VecDeque<String>,
     streams: StreamCache,
     cooldown: Option<HttpCooldown>,
 }
@@ -106,6 +108,7 @@ impl Bridge {
             profile,
             seed: None,
             worker: None,
+            played: VecDeque::new(),
             streams: StreamCache::default(),
             cooldown: None,
         }
@@ -147,7 +150,10 @@ impl Bridge {
             })?;
             self.worker = Some(worker);
         }
-        let request = json!({"source":self.key,"profile":self.profile,"seed":self.seed,"method":method,"track":track,"history":history});
+        let mut request = json!({"source":self.key,"profile":self.profile,"seed":self.seed,"method":method,"track":track,"history":history});
+        if method == "more" {
+            request["played"] = json!(self.played);
+        }
         let result = (|| {
             let worker = self.worker.as_mut().unwrap();
             let cooldown = self.cooldown.as_ref().unwrap();
@@ -187,6 +193,7 @@ impl Backend for Bridge {
     }
     fn start(&mut self) -> Result<Vec<Track>> {
         self.worker = None;
+        self.played.clear();
         let mut tracks: Vec<Track> = serde_json::from_value(self.call("start", None, &[])?)
             .context("Invalid wave tracks")?;
         sanitize_covers(&mut tracks);
@@ -247,8 +254,22 @@ impl Backend for Bridge {
         self.streams.remove(&track.id);
     }
 
-    fn feedback(&mut self, _: &Track, _: Feedback, _: f64) -> Result<()> {
+    fn feedback(&mut self, track: &Track, kind: Feedback, _: f64) -> Result<()> {
+        if matches!(kind, Feedback::Listened) {
+            self.played.retain(|id| id != &track.id);
+            self.played.push_back(track.id.clone());
+            if self.played.len() > 100 {
+                self.played.pop_front();
+            }
+        }
         Ok(())
+    }
+
+    fn set_dislike(&mut self, track: &Track, disliked: bool) -> Result<bool> {
+        if disliked {
+            self.played.retain(|id| id != &track.id);
+        }
+        Ok(false)
     }
 }
 
@@ -261,6 +282,33 @@ fn sanitize_covers(tracks: &mut [Track]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn spotify_only_forwards_listened_tracks_on_the_next_batch() {
+        let mut backend = Bridge::new("spotify", "Spotify", PathBuf::from("unused"));
+        backend.worker = Some(
+            Worker::spawn(Command::new("sh").args([
+                "-c",
+                r#"IFS= read -r line; printf '{"result":%s}\n' "$line""#,
+            ]))
+            .unwrap(),
+        );
+        let mut song: Track =
+            serde_json::from_value(json!({"id":"first","title":"Test","artist":"Test"})).unwrap();
+        backend.feedback(&song, Feedback::Listened, 30.0).unwrap();
+        song.id = "skipped".into();
+        backend.feedback(&song, Feedback::Started, 0.0).unwrap();
+        backend.feedback(&song, Feedback::Skipped, 1.0).unwrap();
+        song.id = "blocked".into();
+        backend.feedback(&song, Feedback::Listened, 30.0).unwrap();
+        backend.set_dislike(&song, true).unwrap();
+        let request = backend
+            .call("more", None, &["first".into(), "unplayed".into()])
+            .unwrap();
+        assert_eq!(request["played"], json!(["first"]));
+        assert_eq!(request["history"], json!(["first", "unplayed"]));
+    }
 
     #[cfg(unix)]
     #[test]
