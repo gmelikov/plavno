@@ -9,7 +9,7 @@ Service integrations use unofficial APIs and depend on account access.
 
 | Source | `l` | `d` and `u` | Playback events sent by plavno |
 | --- | --- | --- | --- |
-| Yandex Music | Like or unlike | Account dislike or undo | My Vibe sends radio start, track start, skip and finish. Skip and finish include seconds played. |
+| Yandex Music | Like or unlike | Account dislike or undo | Reports listens to account history. My Vibe also receives radio start, track start, skip and finish. |
 | VK | Add to or remove from My Music | Account dislike or undo | None |
 | YouTube Music with sign-in | Like or unlike | Account dislike or undo | Adds listened tracks to YouTube history |
 | Spotify | Unavailable | Local only | Passes recent listens to the next radio request |
@@ -24,7 +24,7 @@ Pressing `n` alone never sets an account dislike. My Vibe sends a skip for
 Next and Dislike. Stopping, quitting, restarting the wave, going back and stream
 errors do not send a skip.
 
-For YouTube history and Spotify and SoundCloud radio, plavno counts a listen
+For Yandex and YouTube history and Spotify and SoundCloud radio, plavno counts a listen
 once per playback after 30 seconds of audio or half the track, whichever comes
 first. Pausing, preloading, scrubbing and jumping ahead add no listening time.
 Signed-in YouTube playback uses the player response and its playback tracking
@@ -45,6 +45,12 @@ Use `plavno --source yandex` for My Vibe or `plavno --source yandex --favorites`
 for library shuffle. Use `Shift+F` or `--favorites-newest` to play favorites in
 order, starting with the most recently added track. Yandex Music is also
 available in the Sources menu and Wave Shuffle.
+
+Plavno sends one `/play-audio` report for each qualifying Yandex listen,
+including favorites, Wave Shuffle and replays from local history. This is
+separate from My Vibe feedback. Check new plays in
+[Yandex Music history](https://music.yandex.ru/music-history).
+Plavno does not upload previous local history entries.
 
 For connection errors, run `plavno diagnose yandex`. It checks account access,
 favorites, stream resolution and a 1 KiB audio CDN download without playing

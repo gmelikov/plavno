@@ -285,6 +285,40 @@ impl Yandex {
             .context("The API response is missing result")
     }
 
+    // Account history is separate from the rotor session, including for
+    // favorites and local history replays that have no batch ID.
+    fn report_listen(&mut self, track: &Track, seconds: f64) -> Result<()> {
+        ensure!(
+            !track.id.is_empty() && track.id.bytes().all(|b| b.is_ascii_digit()),
+            "Invalid Yandex track ID"
+        );
+        ensure!(
+            seconds.is_finite() && seconds > 0.0,
+            "Invalid listening time"
+        );
+        self.ensure_uid()?;
+        let uid = self.uid.as_deref().unwrap().to_owned();
+        let now = OffsetDateTime::now_utc();
+        let timestamp = now
+            .replace_millisecond(now.millisecond())?
+            .format(&Rfc3339)?;
+        let duration = track.duration.unwrap_or_default().round() as u64;
+        let result = self.post_form(
+            "/play-audio",
+            [
+                ("uid", uid.as_str()),
+                ("track-id", track.id.as_str()),
+                ("from", "plavno"),
+                ("play-id", timestamp.as_str()),
+                ("timestamp", timestamp.as_str()),
+                ("track-length-seconds", &duration.to_string()),
+                ("total-played-seconds", &format!("{seconds:.3}")),
+            ],
+        )?;
+        ensure!(result == "ok", "Yandex did not confirm playback history");
+        Ok(())
+    }
+
     fn send_event(&mut self, batch: &str, mut event: Value) -> Result<()> {
         let session = self
             .session
@@ -583,17 +617,17 @@ impl Backend for Yandex {
     }
 
     fn feedback(&mut self, track: &Track, kind: Feedback, seconds: f64) -> Result<()> {
-        if track.batch.is_empty() {
-            return Ok(());
-        }
-        let mut event = json!({"trackId": track.id});
-        event["type"] = match kind {
-            Feedback::Interrupted | Feedback::Listened => return Ok(()),
+        let event_type = match kind {
+            Feedback::Listened => return self.report_listen(track, seconds),
+            Feedback::Interrupted => return Ok(()),
             Feedback::Started => "trackStarted",
             Feedback::Finished => "trackFinished",
             Feedback::Skipped => "skip",
+        };
+        if track.batch.is_empty() {
+            return Ok(());
         }
-        .into();
+        let mut event = json!({"trackId": track.id, "type":event_type});
         if !matches!(kind, Feedback::Started) {
             event["totalPlayedSeconds"] = seconds.into();
         }
@@ -1395,7 +1429,7 @@ mod tests {
                 let mut body = vec![0; len];
                 reader.read_exact(&mut body).unwrap();
                 bodies.push(String::from_utf8(body).unwrap());
-                if request == "POST /tracks" {
+                if matches!(request, "POST /tracks" | "POST /play-audio") {
                     assert!(headers.contains("content-type: application/x-www-form-urlencoded"));
                 }
                 let body = json!({"result":result}).to_string();
@@ -1999,6 +2033,81 @@ mod tests {
     }
 
     #[test]
+    fn history_uses_actual_listening_time_with_and_without_a_wave() {
+        let (mut backend, server) = mock_api(vec![
+            ("POST /rotor/session/wave/feedback", json!({})),
+            ("GET /account/status", json!({"account":{"uid":123}})),
+            ("POST /play-audio", json!("ok")),
+            ("POST /rotor/session/wave/feedback", json!({})),
+            ("POST /play-audio", json!("ok")),
+        ]);
+        backend.session = Some("wave".into());
+        let mut song = stream_track();
+        song.duration = Some(210.0);
+        backend.feedback(&song, Feedback::Started, 0.0).unwrap();
+        backend.feedback(&song, Feedback::Listened, 30.25).unwrap();
+        backend.feedback(&song, Feedback::Finished, 210.0).unwrap();
+        song.batch.clear();
+        song.id = "34".into();
+        song.duration = Some(24.0);
+        backend.session = None;
+        backend.feedback(&song, Feedback::Started, 0.0).unwrap();
+        backend.feedback(&song, Feedback::Listened, 12.0).unwrap();
+        backend
+            .feedback(&song, Feedback::Interrupted, 13.0)
+            .unwrap();
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 5);
+        for (index, id, duration, played) in [(2, "12", "210", "30.250"), (4, "34", "24", "12.000")]
+        {
+            let form: HashMap<_, _> = url::form_urlencoded::parse(bodies[index].as_bytes())
+                .into_owned()
+                .collect();
+            assert_eq!(form["uid"], "123");
+            assert_eq!(form["from"], "plavno");
+            assert_eq!(form["track-id"], id);
+            assert_eq!(form["track-length-seconds"], duration);
+            assert_eq!(form["total-played-seconds"], played);
+            assert!(form["timestamp"].ends_with('Z'));
+            assert!(!form["play-id"].is_empty());
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&bodies[0]).unwrap()["event"]["type"],
+            "trackStarted"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&bodies[3]).unwrap()["event"]["type"],
+            "trackFinished"
+        );
+    }
+
+    #[test]
+    fn history_rejects_unconfirmed_changes_and_honors_rate_limits() {
+        let (base, server) = super::super::web::fixture_http_server(|_| {
+            vec![
+                (200, json!({"result":"private error"}).to_string(), ""),
+                (429, String::new(), "Retry-After: 120\r\n"),
+            ]
+        });
+        let mut backend = Yandex::new("test-token".into());
+        backend.base = base.trim_end_matches('/').into();
+        backend.uid = Some("123".into());
+        let song = stream_track();
+        let error = backend
+            .feedback(&song, Feedback::Listened, 30.0)
+            .unwrap_err();
+        assert!(error.to_string().contains("did not confirm"));
+        assert!(!error.to_string().contains("private"));
+        for _ in 0..2 {
+            let error = backend
+                .feedback(&song, Feedback::Listened, 30.0)
+                .unwrap_err();
+            assert!(error.is::<super::super::RateLimited>());
+        }
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
     fn session_protocol_sends_feedback_before_requesting_more_tracks() {
         use std::{
             io::{BufRead, BufReader, Read, Write},
@@ -2082,9 +2191,9 @@ mod tests {
             backend.feedback(&replay, kind, 1.0).unwrap();
         }
         let tracks = backend.start().unwrap();
-        for kind in [Feedback::Interrupted, Feedback::Listened] {
-            backend.feedback(&tracks[0], kind, 30.0).unwrap();
-        }
+        backend
+            .feedback(&tracks[0], Feedback::Interrupted, 30.0)
+            .unwrap();
         backend
             .feedback(&tracks[0], Feedback::Skipped, 0.25)
             .unwrap();
