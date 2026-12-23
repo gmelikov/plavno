@@ -54,7 +54,7 @@ jobs:
         if: matrix.package == 'plavno' && runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libdbus-1-dev ffmpeg
+          sudo apt-get install -y --no-install-recommends cmake libasound2-dev libdbus-1-dev ffmpeg
 
       - name: Install macOS test dependencies
         if: matrix.package == 'plavno' && runner.os == 'macOS'

@@ -29,6 +29,8 @@ jpeg-decoder = { version = "0.3", default-features = false }
 libc = "0.2"
 libwebp-sys = { version = "0.14", default-features = false }
 png = "0.18"
+opus = "0.4"
+symphonia-format-mkv = "0.5.5"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 rodio = { version = "=0.21.1", default-features = false, features = ["playback", "mp3", "flac", "mp4", "vorbis"] }
 rpassword = "7"

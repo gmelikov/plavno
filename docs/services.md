@@ -214,11 +214,11 @@ shuffle, `Shift+F` restarts from the newest addition, and `w` returns to radio.
 A single selected service is required for favorites playback. Like states are
 cached in RAM, and changes appear only after YouTube accepts the request. No likes requests are retried automatically.
 
-YouTube Opus/WebM streams require ffmpeg on PATH, or `PLAVNO_FFMPEG` pointing to
-its executable. Playback errors distinguish conversion failures from CDN HTTP
-errors, timeouts, and TLS failures without displaying signed stream URLs.
-YouTube audio is downloaded in bounded HTTP ranges and piped to ffmpeg for
-decoding; this avoids CDN rejection of ffmpeg's open-ended range requests.
+Plavno requests audio in bounded HTTP ranges and caches the original compressed
+bytes in RAM. For mono and stereo Opus in WebM, Symphonia reads the container
+and libopus decodes the audio directly to PCM. Playback starts without fetching
+the seek index at the end of the file. Other formats that need conversion
+use ffmpeg on PATH or the executable selected by `PLAVNO_FFMPEG`.
 If a YouTube CDN connection fails before audio arrives, plavno tries up to two
 backup hosts advertised in the same stream URL, without probes or extra metadata
 requests. HTTP errors, including 403 and 429, do not trigger this fallback.

@@ -1,3 +1,5 @@
+mod webm;
+
 use crate::backend::{Input, http_agent, network_error_at, rate_limit::HttpCooldown};
 use anyhow::{Context, Result};
 use ctr::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
@@ -1144,6 +1146,9 @@ pub fn cache_input_cancellable(
         } => {
             let mut reader = HttpReader::new(url, aes128_key);
             reader.headers = headers;
+            if hint == "webm" {
+                reader.next_chunk_size = HTTP_SEEK_CHUNK;
+            }
             reader.open()?;
             let len = reader.total.context("Unknown audio stream length")?;
             let first =
@@ -1323,37 +1328,41 @@ fn prepare_segment(
         cancelled: Some(cancelled.clone()),
     });
     let byte_len = cache.state.length();
-    let reader = BufReader::with_capacity(
-        64 * 1024,
-        StreamReader {
-            reader,
-            cancelled: cancelled.clone(),
-            progress: progress.clone(),
-        },
-    );
-    let mut builder = Decoder::builder()
-        .with_data(reader)
-        .with_hint(&cache.hint)
-        .with_seekable(byte_len.is_some())
-        .with_coarse_seek(cache.coarse_seek);
-    if let Some(len) = byte_len {
-        builder = builder.with_byte_len(len);
-    }
-    let mut decoder = builder.build().map_err(|error| {
-        let failure = cache.failure();
-        if let Some(crate::stream::Failure::RateLimited(wait)) = failure {
-            return crate::backend::RateLimited::for_service(
-                "Audio CDN",
-                Duration::from_secs(wait),
-            )
-            .into();
+    let reader = StreamReader {
+        reader,
+        cancelled: cancelled.clone(),
+        progress: progress.clone(),
+    };
+    let mut decoder: Box<dyn Source<Item = f32> + Send> = if cache.hint == "webm" {
+        // Sequential starts must not fetch the index at the end of the stream.
+        let len = if position.is_zero() { None } else { byte_len };
+        Box::new(webm::Webm::open(reader, len)?)
+    } else {
+        let reader = BufReader::with_capacity(64 * 1024, reader);
+        let mut builder = Decoder::builder()
+            .with_data(reader)
+            .with_hint(&cache.hint)
+            .with_seekable(byte_len.is_some())
+            .with_coarse_seek(cache.coarse_seek);
+        if let Some(len) = byte_len {
+            builder = builder.with_byte_len(len);
         }
-        let detail = failure
-            .map(|failure| failure.to_string())
-            .or_else(|| progress.error.lock().unwrap().clone())
-            .unwrap_or_else(|| error.to_string());
-        anyhow::anyhow!("Failed to decode audio: {detail}")
-    })?;
+        Box::new(builder.build().map_err(|error| {
+            let failure = cache.failure();
+            if let Some(crate::stream::Failure::RateLimited(wait)) = failure {
+                return crate::backend::RateLimited::for_service(
+                    "Audio CDN",
+                    Duration::from_secs(wait),
+                )
+                .into();
+            }
+            let detail = failure
+                .map(|failure| failure.to_string())
+                .or_else(|| progress.error.lock().unwrap().clone())
+                .unwrap_or_else(|| error.to_string());
+            anyhow::anyhow!("Failed to decode audio: {detail}")
+        })?)
+    };
     let channels = decoder.channels();
     let sample_rate = decoder.sample_rate();
     anyhow::ensure!(
@@ -2267,6 +2276,54 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn native_webm_plays_and_seeks_from_compressed_cache_offline() {
+        // Four seconds of stereo Opus, 440 Hz then 880 Hz, with WebM cues.
+        let bytes = include_bytes!("../tests/fixtures/tones.webm");
+        let (url, stop, server) = range_server(bytes.to_vec());
+        let cache = cache_input(Input::Http {
+            url,
+            headers: vec![],
+            aes128_key: None,
+            hint: "webm",
+            quality: "Opus".into(),
+        })
+        .unwrap();
+        assert_eq!(cache.buffered_bytes(), HTTP_SEEK_CHUNK as u64);
+        for (index, (position, hz)) in [(0.0, 440.0), (3.0, 880.0), (1.0, 440.0)]
+            .into_iter()
+            .enumerate()
+        {
+            if index == 1 {
+                wait_until(|| cache.buffered_bytes() == bytes.len() as u64);
+            }
+            let prepared =
+                prepare_at(cache.clone(), Arc::new(AtomicBool::new(false)), position).unwrap();
+            assert_eq!(prepared.samples_per_second, 96000);
+            let samples: Vec<_> = prepared.source.block.step_by(2).collect();
+            let crossings = samples
+                .windows(2)
+                .filter(|w| w[0] <= 0.0 && w[1] > 0.0)
+                .count();
+            let measured = crossings as f64 * 48000.0 / samples.len() as f64;
+            assert!(
+                (measured - hz).abs() < 30.0,
+                "position {position}: {measured} Hz"
+            );
+        }
+        drop(stop);
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests,
+            [
+                (0, HTTP_SEEK_CHUNK),
+                (HTTP_SEEK_CHUNK, bytes.len() - HTTP_SEEK_CHUNK)
+            ]
+        );
+        let scrub = prepare_scrub_at(cache, Arc::new(AtomicBool::new(false)), 2.5, true).unwrap();
+        assert!(scrub.source.block.len() > BLOCK_SAMPLES);
     }
 
     #[test]

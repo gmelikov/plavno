@@ -67,11 +67,11 @@ Install a current stable Rust toolchain and the build packages for your distribu
 
 ```sh
 # Debian / Ubuntu
-sudo apt install build-essential pkg-config libasound2-dev libdbus-1-dev
+sudo apt install build-essential cmake pkg-config libasound2-dev libdbus-1-dev
 # Fedora
-sudo dnf install gcc pkgconf-pkg-config alsa-lib-devel dbus-devel
+sudo dnf install gcc cmake pkgconf-pkg-config alsa-lib-devel dbus-devel
 # Arch Linux
-sudo pacman -S base-devel alsa-lib dbus
+sudo pacman -S base-devel cmake alsa-lib dbus
 ```
 
 Then install the player from crates.io.
@@ -99,8 +99,9 @@ Connect a service using the [instructions below](#services), then start playback
 with `plavno --source SOURCE`. For local music, run `plavno local /path/to/music`,
 then `plavno --source local`.
 
-Install ffmpeg and make it available on PATH for HLS playback and conversion of
-formats such as YouTube Opus/WebM. YouTube also needs yt-dlp installed separately. Browser-based
+Install ffmpeg on PATH for HLS and fallback audio conversion. Plavno decodes
+YouTube mono/stereo Opus in WebM and AAC in M4A directly. YouTube also needs
+yt-dlp installed separately. Browser-based
 service sign-in needs Chrome/Chromium, or Edge on Windows. These external programs
 are not included in the archives. On macOS, use `brew install ffmpeg`.
 `PLAVNO_FFMPEG` and `PLAVNO_BROWSER` override their paths.
@@ -303,7 +304,8 @@ On Linux, media keys and `playerctl` work through session D-Bus, for example:
 
 ## Build from source
 
-Install Rust and the build dependencies for your OS:
+Install Rust and CMake (for the bundled libopus), plus the build dependencies
+for your OS:
 
 - **Linux:** `libasound2-dev libdbus-1-dev` on Debian/Ubuntu, or
   `alsa-lib-devel dbus-devel` on Fedora.

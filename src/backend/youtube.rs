@@ -534,12 +534,21 @@ fn stream(value: &Value) -> Result<Input> {
         value["acodec"].as_str().unwrap_or("audio"),
         value["abr"].as_f64().unwrap_or(0.0).round()
     );
-    if value["ext"].as_str() == Some("m4a") && value["protocol"].as_str() == Some("https") {
+    let hint = match (value["ext"].as_str(), value["acodec"].as_str()) {
+        (Some("m4a"), _) => Some("m4a"),
+        (Some("webm"), Some("opus")) if value["audio_channels"].as_u64().unwrap_or(2) <= 2 => {
+            Some("webm")
+        }
+        _ => None,
+    };
+    if let Some(hint) = hint
+        && value["protocol"] == "https"
+    {
         Ok(Input::Http {
             url,
             headers,
             aes128_key: None,
-            hint: "m4a",
+            hint,
             quality,
         })
     } else {
@@ -748,14 +757,18 @@ mod tests {
         assert_eq!(tracks[0].artist, "Artist");
         assert_eq!(tracks[0].duration, Some(181.0));
         assert!(tracks[0].cover_url.is_some());
-        let Input::Pipe { request, .. } = youtube.resolve(&tracks[0]).unwrap() else {
-            panic!("Opus must use the converter")
+        let Input::Http {
+            headers,
+            hint: "webm",
+            ..
+        } = youtube.resolve(&tracks[0]).unwrap()
+        else {
+            panic!("Opus must use the native decoder")
         };
-        assert_eq!(request["headers"], json!([["User-Agent", "fixture"]]));
-        assert_eq!(request["direct"], true);
+        assert_eq!(headers, vec![("User-Agent".into(), "fixture".into())]);
         assert!(matches!(
             youtube.resolve(&tracks[0]).unwrap(),
-            Input::Pipe { .. }
+            Input::Http { hint: "webm", .. }
         ));
         assert_eq!(
             youtube.more(&[tracks[0].id.clone()]).unwrap()[0].id,
