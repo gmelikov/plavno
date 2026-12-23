@@ -320,7 +320,7 @@ impl Engine {
                             if cancel.load(Ordering::Relaxed) {
                                 continue;
                             }
-                            let resolved = backend.resolve(&track);
+                            let resolved = backend.resolve_cancellable(&track, &cancel);
                             let tx = tx.clone();
                             let error_tx = tx.clone();
                             let error_track = track.clone();
@@ -361,7 +361,7 @@ impl Engine {
                             if cancel.load(Ordering::Relaxed) {
                                 continue;
                             }
-                            match backend.resolve(&track) {
+                            match backend.resolve_cancellable(&track, &cancel) {
                                 Ok(input) => {
                                     if cancel.load(Ordering::Relaxed) {
                                         continue;

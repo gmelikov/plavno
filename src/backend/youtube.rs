@@ -1,6 +1,7 @@
 mod likes;
 mod mix;
 mod mood;
+mod resolver;
 
 use super::stream_cache::StreamCache;
 use super::{Backend, Feedback, Input, RateLimited, Track, WaveStyle, web};
@@ -15,7 +16,7 @@ use std::{
     io::{self, Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -39,6 +40,7 @@ struct Session {
     mix: Option<mix::Continuation>,
     playlist: String,
     offset: usize,
+    resolver: resolver::Resolver,
     cookies: Option<PathBuf>,
     account: String,
     auth_user: String,
@@ -61,6 +63,7 @@ fn temporary_path(kind: &str) -> Result<PathBuf> {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.resolver.stop();
         if let Some(path) = &self.cookies {
             let _ = fs::remove_file(path);
             let _ = fs::remove_dir(path.parent().unwrap());
@@ -208,6 +211,7 @@ impl YouTube {
                 radio,
                 playlist,
                 offset: 1,
+                resolver: resolver::Resolver::default(),
                 cookies: None,
                 account,
                 auth_user,
@@ -272,17 +276,23 @@ impl YouTube {
         Ok(command)
     }
 
-    fn execute(&mut self, command: &mut Command) -> Result<Value> {
-        self.check_cooldown()?;
-        let (success, output, errors) = run(command)?;
-        let errors = String::from_utf8_lossy(&errors);
-        if http_status(&errors, 429) {
+    fn check_rate_limit(&mut self, errors: &str) -> Result<()> {
+        if http_status(errors, 429) {
             let wait = regex_lite::Regex::new(r"(?i)retry-after[:= ]+([0-9]+)")
                 .unwrap()
-                .captures(&errors)
+                .captures(errors)
                 .and_then(|c| c[1].parse::<u64>().ok());
             return Err(self.limit(wait)?);
         }
+        Ok(())
+    }
+
+    fn execute(&mut self, command: &mut Command, cancel: &AtomicBool) -> Result<Value> {
+        self.check_cooldown()?;
+        ensure!(!cancel.load(Ordering::Relaxed), "Loading cancelled");
+        let (success, output, errors) = run(command, cancel)?;
+        let errors = String::from_utf8_lossy(&errors);
+        self.check_rate_limit(&errors)?;
         if !success
             && self.enable_node
             && errors.lines().any(|line| {
@@ -303,7 +313,7 @@ impl YouTube {
                     legacy.arg(arg);
                 }
             }
-            return self.execute(&mut legacy);
+            return self.execute(&mut legacy, cancel);
         }
         ensure!(success, "{}", failure(&errors));
         serde_json::from_slice(&output).context("Invalid yt-dlp JSON response; update yt-dlp")
@@ -368,11 +378,11 @@ impl YouTube {
             "--",
             address,
         ]);
-        self.execute(&mut command)
+        self.execute(&mut command, &AtomicBool::new(false))
     }
 }
 
-fn run(command: &mut Command) -> Result<(bool, Vec<u8>, Vec<u8>)> {
+fn run(command: &mut Command, cancel: &AtomicBool) -> Result<(bool, Vec<u8>, Vec<u8>)> {
     let mut child = Process::spawn(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))
         .map_err(|error| if error.kind() == io::ErrorKind::NotFound { anyhow::anyhow!("YouTube requires yt-dlp; install it and make it available on PATH (Debian/Ubuntu: sudo apt install yt-dlp)") } else { anyhow::anyhow!("Cannot start yt-dlp: {error}") })?;
     let stdout = child.stdout.take().unwrap();
@@ -383,6 +393,11 @@ fn run(command: &mut Command) -> Result<(bool, Vec<u8>, Vec<u8>)> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
+            Ok(None) if cancel.load(Ordering::Relaxed) => {
+                child.terminate();
+                let _ = child.wait();
+                break Err(io::Error::other("Loading cancelled"));
+            }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             result => {
                 child.terminate();
@@ -613,6 +628,9 @@ impl Backend for YouTube {
         }
     }
     fn resolve(&mut self, track: &Track) -> Result<Input> {
+        self.resolve_cancellable(track, &AtomicBool::new(false))
+    }
+    fn resolve_cancellable(&mut self, track: &Track, cancel: &AtomicBool) -> Result<Input> {
         ensure!(valid_id(&track.id), "Invalid YouTube video ID");
         if let Some(input) = self.streams.get(&track.id) {
             return Ok(input);
@@ -625,7 +643,17 @@ impl Backend for YouTube {
             "--",
             &format!("https://www.youtube.com/watch?v={}", track.id),
         ]);
-        let value = self.execute(&mut command)?;
+        self.check_cooldown()?;
+        let resolver = &mut self.session.as_mut().unwrap().resolver;
+        let value = match resolver.resolve(&command, &track.id, cancel)? {
+            None => self.execute(&mut command, cancel)?,
+            Some(mut response) => {
+                let errors = response["errors"].as_str().unwrap_or_default();
+                self.check_rate_limit(errors)?;
+                ensure!(response["info"].is_object(), "{}", failure(errors));
+                response["info"].take()
+            }
+        };
         let mut input = stream(&value)?;
         if let Some(available_at) = value["available_at"].as_f64() {
             let timestamp = Duration::try_from_secs_f64(available_at)
@@ -670,7 +698,7 @@ mod tests {
                     .join("target")
                     .join(format!("mock-ytdlp-{}", std::process::id()));
                 fs::create_dir_all(&directory).unwrap();
-                let output = directory.join(format!("yt-dlp{}", std::env::consts::EXE_SUFFIX));
+                let output = directory.join(format!("python{}", std::env::consts::EXE_SUFFIX));
                 let result = Command::new("rustc")
                     .arg("--edition=2024")
                     .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_ytdlp.rs"))

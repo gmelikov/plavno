@@ -345,6 +345,14 @@ impl Backend for Multi {
         let key = self.source(track).to_owned();
         self.slot(&key)?.backend.resolve(track)
     }
+    fn resolve_cancellable(
+        &mut self,
+        track: &Track,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Input> {
+        let key = self.source(track).to_owned();
+        self.slot(&key)?.backend.resolve_cancellable(track, cancel)
+    }
     fn invalidate_stream(&mut self, track: &Track) {
         let key = self.source(track).to_owned();
         if let Ok(slot) = self.slot(&key) {

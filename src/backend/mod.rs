@@ -271,6 +271,13 @@ pub trait Backend: Send {
     }
     fn more(&mut self, history: &[String]) -> Result<Vec<Track>>;
     fn resolve(&mut self, track: &Track) -> Result<Input>;
+    fn resolve_cancellable(
+        &mut self,
+        track: &Track,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Input> {
+        self.resolve(track)
+    }
     fn invalidate_stream(&mut self, _track: &Track) {}
     fn feedback(&mut self, track: &Track, kind: Feedback, seconds: f64) -> Result<()>;
     fn supports_favorites(&self) -> bool {

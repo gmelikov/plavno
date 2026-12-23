@@ -106,6 +106,16 @@ run `brew install yt-dlp`. On Windows, put `yt-dlp.exe` on PATH. yt-dlp is optio
 for other sources and is not included in release archives or installed by the
 Homebrew formula. `PLAVNO_YT_DLP` overrides its executable path.
 
+On Linux with [uv](https://docs.astral.sh/uv/), you can install or reinstall
+`yt-dlp` and `yt-dlp-ejs` together in the same environment:
+
+```sh
+uv tool install --reinstall --python 3.14 yt-dlp --with yt-dlp-ejs
+```
+
+Run `command -v yt-dlp` to check which executable plavno will find. If another
+installation takes precedence, set `export PLAVNO_YT_DLP="$(uv tool dir --bin)/yt-dlp"`.
+
 For full YouTube support, install a supported JavaScript runtime: **Node.js 22+**
 or **Deno 2.3+**, available on PATH. plavno passes `--js-runtimes node`, retaining
 yt-dlp's default Deno support. Older yt-dlp versions that reject this optional flag
@@ -181,10 +191,14 @@ the catalog and selected categories' playlist IDs stay in RAM for up to 30 minut
 scoped to the account. Restarts of a wave reuse that catalog; HTTP 429 cooldowns
 still survive application restarts. Missing categories are reported explicitly.
 
-yt-dlp fetches bounded flat playlist batches and resolves audio URLs only for
-tracks selected for playback or adjacent preloading. It does not download audio.
-The existing Rust RAM cache handles download, seeking, and replay; the yt-dlp
-process exits after each metadata request. No signed URL cache is written to disk.
+Plavno uses yt-dlp to resolve audio URLs for playback and adjacent tracks.
+For a Python entry point such as the Linux uv installation above, plavno
+reuses a single Python process and yt-dlp instance within the YouTube session.
+It stops after ten minutes of inactivity or when the session closes. Standalone
+executables, wrappers and incompatible Python installations use the regular CLI.
+Flat playlist requests still use the CLI. Plavno never retries a dispatched
+worker request through the CLI. Signed audio URLs stay in RAM.
+
 Before downloading, plavno honors yt-dlp's `available_at` timestamp for the selected
 audio format. Some YouTube streams reject early downloads with HTTP 403; waiting
 does not require another metadata request or a CDN probe. A wait longer than two

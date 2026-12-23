@@ -148,6 +148,14 @@ A saved profile seed is also supported; `--seed` overrides it for this run.
 Install [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation) separately and make it
 available on PATH. On Debian/Ubuntu, run `sudo apt install yt-dlp`; on macOS,
 run `brew install yt-dlp`. It is optional and is not bundled with plavno.
+
+On Linux with [uv](https://docs.astral.sh/uv/), you can install or reinstall
+`yt-dlp` and `yt-dlp-ejs` together in the same environment:
+
+```sh
+uv tool install --reinstall --python 3.14 yt-dlp --with yt-dlp-ejs
+```
+
 For full YouTube support, yt-dlp also needs [yt-dlp-ejs and a JavaScript runtime](https://github.com/yt-dlp/yt-dlp/wiki/EJS):
 Node.js 22+ or Deno 2.3+. plavno enables Node.js alongside yt-dlp's default Deno
 support; install the runtime separately and put it on PATH.
