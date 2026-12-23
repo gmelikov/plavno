@@ -761,7 +761,22 @@ fn tui_sigterm_restores_terminal_modes() {
     );
     assert_ne!(settings.c_lflag & libc::ICANON, 0);
     assert_ne!(settings.c_lflag & libc::ECHO, 0);
-    assert!(fixture.child.wait().unwrap().success());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = fixture.child.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "Player exited with {status} after SIGTERM"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Player restored the terminal but did not exit after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -869,18 +884,22 @@ fn tui_keeps_full_height_album_artwork_when_visualization_is_disabled() {
     let cover_track = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tagged.flac");
     let (_fixture, mut master) = spawn_player(&["--no-wave", "--file", cover_track]);
     let mut output = Vec::new();
+    let cover_row = usize::from(PLAYER_ROWS) / 2;
+    let has_full_height_cover = |screen: &str| {
+        screen
+            .lines()
+            .nth(cover_row)
+            .is_some_and(|line| line.contains('▀'))
+    };
     read_until(&mut master, &mut output, |bytes| {
         screen_text(bytes).contains("Playing")
     });
     master.write_all(b" ").unwrap();
     read_until(&mut master, &mut output, |bytes| {
         let screen = screen_text(bytes);
-        screen.contains("Paused") && screen.contains('▀')
+        screen.contains("Paused") && has_full_height_cover(&screen)
     });
-    let cover_row = usize::from(PLAYER_ROWS) / 2;
-    let screen = screen_text(&output);
-    assert!(!has_wave(&screen));
-    assert!(screen.lines().nth(cover_row).unwrap().contains('▀'));
+    assert!(!has_wave(&screen_text(&output)));
 
     master.write_all(b"v").unwrap();
     read_until(&mut master, &mut output, |bytes| {
@@ -889,15 +908,10 @@ fn tui_keeps_full_height_album_artwork_when_visualization_is_disabled() {
     click_label(&mut master, &mut output, "v Visual");
     read_until(&mut master, &mut output, |bytes| {
         let screen = screen_text(bytes);
-        !has_wave(&screen) && screen.contains("Wave visualization disabled")
+        !has_wave(&screen)
+            && screen.contains("Wave visualization disabled")
+            && has_full_height_cover(&screen)
     });
-    assert!(
-        screen_text(&output)
-            .lines()
-            .nth(cover_row)
-            .unwrap()
-            .contains('▀')
-    );
 }
 
 #[test]
@@ -913,10 +927,10 @@ fn tui_cycles_all_cover_renderers_during_playback() {
     let before = output.len();
     master.write_all(b"a").unwrap();
     read_until(&mut master, &mut output, |bytes| {
-        screen_text(bytes).contains("Cover: Half blocks")
+        let screen = screen_text(bytes);
+        screen.contains("Cover: Half blocks") && screen.contains('▀')
     });
     assert!(!has_sixel_since(&output, before));
-    assert!(screen_text(&output).contains('▀'));
 
     click_label(&mut master, &mut output, "a Cover");
     read_until(&mut master, &mut output, |bytes| {
