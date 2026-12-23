@@ -58,7 +58,16 @@ jobs:
 
       - name: Install macOS test dependencies
         if: matrix.package == 'plavno' && runner.os == 'macOS'
-        run: brew install ffmpeg
+        # Homebrew can build FFmpeg and its dependencies from source on Intel.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ffmpeg"
+          python="$RUNNER_TEMP/ffmpeg/bin/python"
+          "$python" -m pip install --only-binary=:all: --no-deps --require-hashes -r /dev/stdin <<'EOF'
+          imageio-ffmpeg==0.6.0 --hash=sha256:9d2baaf867088508d4a3458e61eeb30e945c4ad8016025545f66c4b5aaef0a61 --hash=sha256:b1ae3173414b5fc5f538a726c4e48ea97edc0d2cdc11f103afee655c463fa742
+          EOF
+          ffmpeg=$("$python" -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')
+          "$ffmpeg" -version
+          echo "PLAVNO_FFMPEG=$ffmpeg" >> "$GITHUB_ENV"
 
       - name: Install Windows test dependencies
         if: matrix.package == 'plavno' && runner.os == 'Windows'
