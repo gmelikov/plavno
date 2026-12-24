@@ -50,6 +50,10 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
+      - name: Test Release lookup
+        if: matrix.package == 'plavno' && runner.os == 'Linux' && hashFiles('.github/scripts/test_find_release.py') != ''
+        run: python3 -m unittest discover -s .github/scripts
+
       - name: Install Linux dependencies
         if: matrix.package == 'plavno' && runner.os == 'Linux'
         run: |

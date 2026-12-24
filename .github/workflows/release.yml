@@ -189,7 +189,10 @@ jobs:
           merge-multiple: true
 
       - name: Verify checksums
+        env:
+          RELEASE_SHA: ${{ needs.validate.outputs.sha }}
         run: |
+          jq -n --arg tag "$RELEASE_TAG" --arg sha "$RELEASE_SHA" '{tag: $tag, sha: $sha}' > dist/source.json
           cat dist/*.sha256 > dist/SHA256SUMS
           (cd dist && sha256sum --check SHA256SUMS)
           cat dist/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
@@ -197,7 +200,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-checksums
-          path: dist/SHA256SUMS
+          path: |
+            dist/SHA256SUMS
+            dist/source.json
           if-no-files-found: error
 
       - name: Publish GitHub Release
