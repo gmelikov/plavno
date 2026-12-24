@@ -10,7 +10,11 @@ import zipfile
 
 
 def api(path):
-    return subprocess.check_output(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"])
+    command = ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"]
+    # Runner logs contain ANSI color codes. Capture them only for parsing.
+    if path.endswith("/logs") and os.environ.get("GITHUB_ACTIONS"):
+        command.append("--allow-escape-sequences")
+    return subprocess.check_output(command)
 
 
 def legacy_checkout(run_id, sha):
